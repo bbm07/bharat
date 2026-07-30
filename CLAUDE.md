@@ -20,7 +20,9 @@ python -m scanner.cli --date today      # live Layer 1 pull
 python scripts/replay_fixtures.py       # offline demo over recorded payloads
 ```
 
-There is no linter or type-checker configured yet.
+CI is `.github/workflows/tests.yml` (Linux + Windows, Python 3.11/3.13, plus a cp1252
+Windows run and an offline end-to-end replay). There is no linter or type-checker
+configured yet.
 
 ## Architecture
 

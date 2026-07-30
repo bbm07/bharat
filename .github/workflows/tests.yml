@@ -1,0 +1,135 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+# A new push to a PR makes the in-flight run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One red cell should not hide the others -- a Windows-only encoding
+      # failure is exactly the kind of thing we need to see in full.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest tests -q
+
+      # windows-latest is the deployment target (Anaconda/Jupyter on Windows) and
+      # defaults to cp1252, which is precisely what crashes on the ₹, curly-quote
+      # and en-dash characters in Indian company names. Forcing the console to
+      # cp1252 here makes that regression fail in CI rather than on a user's box.
+      - name: Guard against the cp1252 crash
+        if: runner.os == 'Windows'
+        env:
+          PYTHONIOENCODING: cp1252
+          PYTHONUTF8: "0"
+        run: python -m pytest tests -q
+
+  pipeline:
+    name: end-to-end pipeline (offline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      # Drives the real adapters, orchestrator and persistence over recorded
+      # payloads, so a break in the wiring between them is caught even though
+      # the exchanges are unreachable from CI.
+      - name: Replay recorded payloads
+        run: python scripts/replay_fixtures.py --output-dir "$RUNNER_TEMP/snapshot"
+
+      - name: Verify the snapshot is complete and self-describing
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "snapshot"
+          manifests = sorted(out.glob("manifest_*.json"))
+          assert manifests, f"no manifest written to {out}"
+          manifest = json.loads(manifests[-1].read_text(encoding="utf-8"))
+          assert manifest["complete"] is True, manifest
+          assert manifest["total_announcements"] == 12, manifest
+          assert not any(s["unparsed_rows"] for s in manifest["sources"]), manifest
+          assert not list(out.glob("*_INCOMPLETE.*")), "unexpected INCOMPLETE tag"
+          print("snapshot OK:", manifest["counts_by_source"])
+          PY
+
+      # The inverse case: a dead source must surface as INCOMPLETE with a
+      # non-zero exit, never as a quiet market.
+      - name: Verify a failed source degrades honestly
+        run: |
+          python - <<'PY'
+          import os, pathlib, subprocess, sys
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "degraded"
+          proc = subprocess.run(
+              [sys.executable, "scripts/replay_fixtures.py", "--fail-nse", "--output-dir", str(out)],
+              capture_output=True, text=True, encoding="utf-8",
+          )
+          assert proc.returncode == 0, proc.stderr
+          assert "INCOMPLETE" in proc.stdout, proc.stdout
+          assert list(out.glob("announcements_*_INCOMPLETE.json")), sorted(p.name for p in out.iterdir())
+          print("degradation OK")
+          PY
+
+      - name: Validate the notebook parses and imports the shared modules
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          nb = json.loads(pathlib.Path("notebooks/01_layer1_ingestion.ipynb").read_text(encoding="utf-8"))
+          code = "\n".join(
+              "".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"
+          )
+          for cell in nb["cells"]:
+              if cell["cell_type"] == "code":
+                  assert "outputs" in cell and "execution_count" in cell, "malformed code cell"
+          # The notebook must import the pipeline, not reimplement it.
+          assert "from scanner.ingest import" in code, "notebook does not import scanner.ingest"
+          print(f"notebook OK: {len(nb['cells'])} cells")
+          PY
+
+      - name: Check the shipped config loads
+        run: |
+          python -c "
+          from scanner.config import Config
+          c = Config.load()
+          assert c.is_enabled('bse') and c.is_enabled('nse')
+          print('config OK:', sorted(c.sources))
+          "

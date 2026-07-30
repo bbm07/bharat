@@ -22,7 +22,8 @@ that plausibly move the stock — while suppressing procedural/compliance noise.
 pip install -r requirements.txt
 ```
 
-Everything ships with Anaconda; the code targets Python 3.10+ on Windows.
+Everything ships with Anaconda. CI verifies Python 3.11 and 3.13 on both Linux and Windows;
+older versions are untested.
 
 ## Run
 
@@ -134,6 +135,13 @@ python -m pytest tests -q
 `tests/fixtures/`, so the suite never touches the network. Coverage is weighted toward the
 failure modes: proxy denials, HTML error pages served with HTTP 200, expired NSE cookies,
 mid-pagination timeouts, renamed fields, and the holiday-vs-outage distinction.
+
+CI (`.github/workflows/tests.yml`) runs the suite on Linux and Windows across Python 3.11
+and 3.13, and additionally re-runs it on Windows with `PYTHONIOENCODING=cp1252` and
+`PYTHONUTF8=0` — so an I/O call that skips `scanner/utils/io.py` and reintroduces the
+cp1252 crash fails in CI rather than on a user's machine. A second job replays the
+recorded payloads end-to-end and asserts both that a healthy run is `complete` with zero
+unparsed rows, and that a dead source produces an `_INCOMPLETE` snapshot.
 
 The fixtures include the **wholly-owned step-down subsidiary merger** calibration case, and
 a test asserts the phrases marking it as an internal reorganisation survive normalisation —
