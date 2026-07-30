@@ -1,0 +1,124 @@
+# Indian Equity Value-Event Scanner -- configuration
+#
+# Code reads this file; nothing tunable is hard-coded. Only the Layer 1 keys
+# below are consumed today -- keys for later layers can be added here and will
+# round-trip untouched (Config.extra) until those layers are built.
+
+logging:
+  level: INFO
+
+sources:
+  bse:
+    enabled: true
+    timeout_seconds: 30
+    max_retries: 3
+    # BSE paginates; each page is ~50 rows. A busy day is 1500+ market-wide
+    # announcements, so leave headroom -- the adapter stops early on its own.
+    max_pages: 60
+    page_size_hint: 50
+    scrip_code: ""        # "" = whole market; set a code to scan one company
+
+  nse:
+    enabled: true
+    timeout_seconds: 30
+    max_retries: 3
+    # NSE rejects or truncates long ranges; requests are chunked to this size.
+    max_range_days: 30
+    index: equities
+
+ingestion:
+  # Reserved for Layer 1 extensions (PDF text extraction, RSS feeds).
+  fetch_attachment_text: false
+
+# Layer 3. These weights are engineering judgement, NOT calibration -- Layer 6
+# exists to test whether the |score| ordering matches realised abnormal returns.
+scoring:
+  # Screener.in CSV export. Missing file => every magnitude reported as unknown
+  # (never silently assumed to be average).
+  fundamentals_csv: data/fundamentals.csv
+
+  # Multiplier used when a magnitude basis applies but the fundamentals to
+  # compute it are absent. Below 1.0 on purpose: an event we could not size
+  # must rank below an equivalent one we could.
+  magnitude_unknown: 0.7
+
+  # No default FX rate. A USD figure is left unconverted rather than guessed,
+  # because the rate would silently set the magnitude. Set it to enable
+  # conversion of foreign-currency deal values.
+  # usd_inr: 83.5
+
+  # Per-event-type base weights. Anything omitted falls back to tier_weights.
+  base_weights:
+    auditor_issue: 75          # strongest single red flag in the taxonomy
+    demerger_spinoff: 65
+    guidance_change: 62
+    regulatory_legal: 62
+    results: 60
+    promoter_stake_change: 60
+    order_loss: 58             # losses reprice harder than equivalent wins
+    ma_acquisition: 58
+    pledge_change: 58
+    fundraise: 55
+    ma_divestment: 55
+    order_win: 52
+    rating_action: 50
+    management_change: 48
+    capex_expansion: 45
+    dividend_buyback: 45
+    block_bulk_deal: 40
+    plant_disruption: 35
+    related_party_transaction: 30
+    jv_partnership_mou: 25
+    debt_repayment_refinance: 28
+    investor_presentation: 22
+
+  # Fallback when an event type has no explicit weight above.
+  tier_weights:
+    A: 55
+    B: 28
+    C: 0        # noise scores zero whatever the numbers say
+    UNKNOWN: 0  # unjudged: flagged for review, never ranked
+
+output:
+  directory: data/raw
+
+# Layer 6. The event study is what decides whether the Layer 3 scores mean
+# anything; until it runs on real prices, every score is an untested hypothesis.
+backtest:
+  # Long-format daily closes: date,symbol,close. Populate from NSE bhavcopy.
+  # The benchmark series lives in the same file under its own symbol.
+  prices_csv: data/prices.csv
+  benchmark: NIFTY
+
+  # Event window in TRADING days: one session before through five after.
+  window: [-1, 5]
+
+  # Which tiers to evaluate. The brief specifies Tier A events.
+  tiers: [A]
+
+  # false => market-adjusted returns (beta fixed at 1.0), the honest default on a
+  # small sample. true => estimate beta per event from prior sessions, falling
+  # back to 1.0 where there is not enough clean history.
+  estimate_beta: false
+
+  # Permutation count for the significance test. Higher is slower and more
+  # precise; the seed is fixed in code so a reported p-value is reproducible.
+  permutations: 2000
+
+# Layer 4 splits the report into Watchlist and Market-wide using this list.
+#
+# Entries are classified by shape, so you can mix them:
+#   RELIANCE       -> NSE trading symbol
+#   INE002A01018   -> ISIN
+#   500325         -> BSE scrip code
+#
+# BSE announcements carry a scrip code and NO symbol, so a symbol-only watchlist
+# would miss them. Matching cross-references the fundamentals file to resolve all
+# three identifiers onto one company -- keep that file populated for the
+# companies you follow, or watchlist them by scrip code as well.
+#
+# Empty means market-wide only (no watchlist section in the report).
+watchlist: []
+  # - RELIANCE
+  # - LT
+  # - 500325

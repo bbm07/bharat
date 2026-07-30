@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Ingested snapshots are reproducible output, not source.
+data/raw/*
+!data/raw/.gitkeep

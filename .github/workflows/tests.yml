@@ -1,0 +1,367 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+# A new push to a PR makes the in-flight run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One red cell should not hide the others -- a Windows-only encoding
+      # failure is exactly the kind of thing we need to see in full.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest tests -q
+
+      # windows-latest is the deployment target (Anaconda/Jupyter on Windows) and
+      # defaults to cp1252, which is precisely what crashes on the ₹, curly-quote
+      # and en-dash characters in Indian company names. Forcing the console to
+      # cp1252 here makes that regression fail in CI rather than on a user's box.
+      - name: Guard against the cp1252 crash
+        if: runner.os == 'Windows'
+        env:
+          PYTHONIOENCODING: cp1252
+          PYTHONUTF8: "0"
+        run: python -m pytest tests -q
+
+  pipeline:
+    name: end-to-end pipeline (offline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      # Drives the real adapters, orchestrator and persistence over recorded
+      # payloads, so a break in the wiring between them is caught even though
+      # the exchanges are unreachable from CI.
+      - name: Replay recorded payloads
+        run: python scripts/replay_fixtures.py --output-dir "$RUNNER_TEMP/snapshot"
+
+      - name: Verify the snapshot is complete and self-describing
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "snapshot"
+          manifests = sorted(out.glob("manifest_*.json"))
+          assert manifests, f"no manifest written to {out}"
+          manifest = json.loads(manifests[-1].read_text(encoding="utf-8"))
+          assert manifest["complete"] is True, manifest
+          assert manifest["total_announcements"] == 12, manifest
+          assert not any(s["unparsed_rows"] for s in manifest["sources"]), manifest
+          assert not list(out.glob("*_INCOMPLETE.*")), "unexpected INCOMPLETE tag"
+          print("snapshot OK:", manifest["counts_by_source"])
+          PY
+
+      # The inverse case: a dead source must surface as INCOMPLETE with a
+      # non-zero exit, never as a quiet market.
+      - name: Verify a failed source degrades honestly
+        run: |
+          python - <<'PY'
+          import os, pathlib, subprocess, sys
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "degraded"
+          proc = subprocess.run(
+              [sys.executable, "scripts/replay_fixtures.py", "--fail-nse", "--output-dir", str(out)],
+              capture_output=True, text=True, encoding="utf-8",
+          )
+          assert proc.returncode == 0, proc.stderr
+          assert "INCOMPLETE" in proc.stdout, proc.stdout
+          assert list(out.glob("announcements_*_INCOMPLETE.json")), sorted(p.name for p in out.iterdir())
+          print("degradation OK")
+          PY
+
+      # The calibration case is the acceptance criterion for Layer 2, so it is
+      # guarded end-to-end -- recorded payload through normalisation to tier --
+      # not just in the classifier's own unit tests.
+      - name: Verify the calibration case classifies as Tier C
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path[:0] = ["scripts", "tests", "."]
+          from datetime import date
+          from replay_fixtures import bse_source, nse_source, DAY
+          from scanner.classify import classify_all, coverage_summary, EventType, Tier
+          from scanner.config import Config
+          from scanner.ingest import run_ingestion
+
+          run = run_ingestion(Config(), DAY, DAY, sources=[bse_source(), nse_source()])
+          assert run.complete, run.summary_lines()
+          items = classify_all(run.announcements)
+
+          reorgs = [i for i in items if i.classification.is_wholly_owned_internal_reorg]
+          assert len(reorgs) == 2, f"expected the NTPC filing from both exchanges, got {len(reorgs)}"
+          assert {i.announcement.source for i in reorgs} == {"BSE", "NSE"}
+          for item in reorgs:
+              assert item.classification.tier is Tier.C, item.classification
+              assert item.classification.event_type is EventType.INTERNAL_REORG_WOS
+
+          # No "Scheme of Arrangement" row may leak into Tier A on this day.
+          for item in items:
+              if "scheme of arrangement" in item.announcement.subcategory.lower():
+                  assert item.classification.tier is Tier.C, item.announcement.headline
+
+          # And the real value events must survive the filter.
+          kept = {i.classification.event_type for i in items if i.classification.is_value_event}
+          assert EventType.ORDER_WIN in kept and EventType.RATING_ACTION in kept, kept
+          print("calibration OK:", coverage_summary(items)["tier_counts"])
+          PY
+
+      # Layer 3's discipline, guarded end-to-end: the same order must score
+      # differently against different fundamentals, and a missing denominator
+      # must be reported rather than assumed to be neutral.
+      - name: Verify magnitude scales with fundamentals and unknowns are flagged
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path[:0] = ["scripts", "tests", "."]
+          from scanner.classify import classify_all
+          from scanner.config import Config
+          from scanner.models import Announcement
+          from scanner.score import FundamentalsStore, ScoringWeights, score_one
+          from scanner.score import weights as W
+
+          config = Config.load()
+          weights = ScoringWeights.from_config(config.scoring)
+          store = FundamentalsStore.from_csv("tests/fixtures/fundamentals_sample.csv")
+          assert len(store) > 0, "fundamentals fixture failed to load"
+
+          ORDER = "Received a Letter of Award for an order worth Rs. 4,250 Crore."
+
+          def score_for(symbol, fundamentals="lookup"):
+              a = Announcement(source="NSE", source_id=symbol, source_reliability=1.0,
+                               company_name=symbol, nse_symbol=symbol,
+                               subcategory="Award of Order / Receipt of Order", headline=ORDER)
+              item = classify_all([a])[0]
+              f = store.get(symbol=symbol) if fundamentals == "lookup" else fundamentals
+              return score_one(item, f, weights)
+
+          big, mid, small = (score_for(s) for s in ("RELIANCE", "LT", "SMALLCAP"))
+          assert big.value < mid.value < small.value, (big.value, mid.value, small.value)
+          assert big.value < 20, f"0.4% of revenue should not score high, got {big.value}"
+          assert small.value == 100.0, small.value
+          for s in (big, mid, small):
+              assert -100.0 <= s.value <= 100.0
+              assert s.magnitude_known
+
+          # Missing fundamentals: explicitly NOT the neutral 1.0.
+          unsized = score_for("GHOST", fundamentals=None)
+          assert unsized.magnitude_known is False
+          assert "magnitude unknown" in unsized.notes
+          assert unsized.components["magnitude_multiplier"] == W.MAGNITUDE_UNKNOWN
+          assert unsized.components["magnitude_multiplier"] < 1.0
+          assert unsized.confidence < mid.confidence
+          print(f"magnitude OK: reliance={big.value:+.1f} lt={mid.value:+.1f} "
+                f"small={small.value:+.1f} unsized={unsized.value:+.1f}")
+          PY
+
+      # Layers 4+5: the deliverable. Guards the watchlist cross-reference (BSE
+      # rows have no NSE symbol) and that an incomplete run cannot masquerade as
+      # a full report on disk.
+      - name: Verify the report splits, matches BSE rows, and flags partial coverage
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys, tempfile
+          sys.path[:0] = ["scripts", "tests", "."]
+          from replay_fixtures import bse_source, nse_source, DAY
+          from scanner.config import Config
+          from scanner.ingest import run_ingestion
+          from scanner.pipeline import run_pipeline, write_report
+          from scanner.score import FundamentalsStore
+
+          config = Config.load()
+          config.watchlist = ["RELIANCE"]
+          store = FundamentalsStore.from_csv("tests/fixtures/fundamentals_sample.csv")
+
+          run = run_ingestion(config, DAY, DAY, sources=[bse_source(), nse_source()])
+          result = run_pipeline(config, DAY, DAY, store=store, run=run)
+          assert result.complete
+          assert result.feed.total_ranked == 5, result.feed.counts()
+
+          # A symbol watchlist must catch the BSE copy, which carries only a scrip code.
+          sources = {i.announcement.source for i in result.feed.watchlist}
+          assert sources == {"BSE", "NSE"}, f"BSE row dropped from the watchlist: {sources}"
+
+          # The calibration case must not appear anywhere in the report.
+          ranked = result.feed.watchlist + result.feed.market_wide
+          assert all(not i.classification.is_wholly_owned_internal_reorg for i in ranked)
+          assert "internal_reorg_wos" not in result.markdown
+          # And the report must never claim calibration it does not have.
+          assert "uncalibrated" in result.markdown
+          assert result.manifest["scores_calibrated"] is False
+
+          with tempfile.TemporaryDirectory() as tmp:
+              paths = write_report(result, tmp)
+              assert paths["markdown"].name == "report_20260729.md"
+              payload = json.loads(paths["json"].read_text(encoding="utf-8"))
+              assert payload["manifest"]["coverage_complete"] is True
+
+          # A failed source: warning first, INCOMPLETE in the filename.
+          broken_run = run_ingestion(config, DAY, DAY, sources=[bse_source(), nse_source(fail=True)])
+          broken = run_pipeline(config, DAY, DAY, store=store, run=broken_run)
+          assert broken.complete is False
+          assert "INCOMPLETE COVERAGE" in broken.markdown
+          assert broken.markdown.index("INCOMPLETE COVERAGE") < broken.markdown.index("## Watchlist")
+          with tempfile.TemporaryDirectory() as tmp:
+              paths = write_report(broken, tmp)
+              assert "INCOMPLETE" in paths["markdown"].name, paths["markdown"].name
+              assert json.loads(paths["json"].read_text(encoding="utf-8"))["manifest"]["coverage_complete"] is False
+
+          print("report OK:", result.feed.counts())
+          PY
+
+      # Layer 6 must be honest in both directions: no edge invented from noise,
+      # and real edge detected when it exists. A study that always says "no edge"
+      # would pass a one-sided check while being useless.
+      - name: Verify the event study reports null on noise and detects a planted effect
+        run: |
+          python - <<'PY'
+          import sys
+          from datetime import date, datetime, timedelta
+          sys.path[:0] = ["tests", "."]
+          from scanner.backtest import PriceStore, Series, run_event_study
+          from scanner.backtest.stats import MIN_USEFUL_SAMPLE
+          from scanner.classify import classify_all
+          from scanner.classify.taxonomy import Classification, EventType, Tier
+          from scanner.models import IST, Announcement
+          from scanner.score import FundamentalsStore, score_all
+          from scanner.score.engine import Score, ScoredAnnouncement
+
+          prices = PriceStore.from_csv("tests/fixtures/prices_sample.csv")
+          fundamentals = FundamentalsStore.from_csv("tests/fixtures/fundamentals_sample.csv")
+          assert prices.has_benchmark
+
+          # (a) random-walk prices -> must report no edge
+          sessions = prices.get("RELIANCE").dates
+          symbols = ["RELIANCE", "LT", "SBIN", "TATAMOTORS", "SMALLCAP", "TCS", "HCLTECH", "NTPC"]
+          anns = []
+          for i in range(40):
+              s = symbols[i % len(symbols)]
+              d = sessions[30 + i * 4]
+              anns.append(Announcement(
+                  source="NSE", source_id=f"{s}-{i}", source_reliability=1.0, company_name=s,
+                  nse_symbol=s, subcategory="Award of Order / Receipt of Order",
+                  headline="Received a Letter of Award for an order worth Rs. 4,250 Crore.",
+                  disclosed_at=datetime(d.year, d.month, d.day, 11, 0, tzinfo=IST)))
+          null_result = run_event_study(score_all(classify_all(anns), fundamentals), prices,
+                                        permutations=500)
+          assert null_result.n == 40, null_result.skipped
+          assert not null_result.magnitude_correlation.is_significant, (
+              "the study found significance in random-walk prices")
+          assert "no demonstrated edge" in null_result.verdict()
+
+          # (b) a planted effect -> must be detected
+          days, day = [], date(2026, 1, 1)
+          while len(days) < 200:
+              if day.weekday() < 5:
+                  days.append(day)
+              day += timedelta(days=1)
+          planted = PriceStore([Series("NIFTY", days, [1000.0] * len(days))])
+          events = []
+          for i in range(40):
+              symbol, idx = f"SYM{i:02d}", 40 + i * 3
+              value = 10 + (i % 10) * 10
+              drift = value / 100 * 0.01
+              closes = [100.0]
+              for pos in range(1, len(days)):
+                  closes.append(closes[-1] * (1 + (drift if idx <= pos <= idx + 5 else 0.0)))
+              planted.add(Series(symbol, days, closes))
+              ev = days[idx]
+              events.append(ScoredAnnouncement(
+                  Announcement(source="NSE", source_id=symbol, source_reliability=1.0,
+                               company_name=symbol, nse_symbol=symbol,
+                               subcategory="Award of Order / Receipt of Order", headline="Order win",
+                               disclosed_at=datetime(ev.year, ev.month, ev.day, 11, 0, tzinfo=IST)),
+                  Classification(event_type=EventType.ORDER_WIN, tier=Tier.A, confidence=0.9,
+                                 rationale="planted"),
+                  Score(value=float(value), confidence=0.9, direction=1, rationale="planted")))
+          planted_result = run_event_study(events, planted, permutations=500)
+          assert planted_result.magnitude_correlation.coefficient > 0.8, planted_result.verdict()
+          assert planted_result.magnitude_correlation.is_significant
+
+          # A small sample must never read as evidence.
+          small = run_event_study(score_all(classify_all(anns[:5]), fundamentals), prices,
+                                  permutations=100)
+          assert "nothing can be concluded" in small.verdict()
+          assert str(MIN_USEFUL_SAMPLE) in small.verdict()
+
+          print(f"event study OK: null rho={null_result.magnitude_correlation.coefficient:+.3f} "
+                f"(p={null_result.magnitude_correlation.p_value:.3f}), "
+                f"planted rho={planted_result.magnitude_correlation.coefficient:+.3f}")
+          PY
+
+      - name: Validate the notebooks parse and import the shared modules
+        run: |
+          python - <<'PY'
+          import json, pathlib
+
+          expected = {
+              "notebooks/01_layer1_ingestion.ipynb": "from scanner.ingest import",
+              "notebooks/02_layer2_classifier.ipynb": "from scanner.classify import",
+              "notebooks/03_layer3_scoring.ipynb": "from scanner.score import",
+              "notebooks/04_layers45_report.ipynb": "from scanner.pipeline import",
+              "notebooks/05_layer6_eventstudy.ipynb": "from scanner.backtest import",
+          }
+          found = sorted(str(p) for p in pathlib.Path("notebooks").glob("*.ipynb"))
+          assert found == sorted(expected), f"unexpected notebook set: {found}"
+
+          for path, required_import in expected.items():
+              nb = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+              cells = nb["cells"]
+              for cell in cells:
+                  if cell["cell_type"] == "code":
+                      assert "outputs" in cell and "execution_count" in cell, f"malformed cell in {path}"
+                      # Fail on a syntax error rather than waiting for a human to run it.
+                      compile("".join(cell["source"]), path, "exec")
+              code = "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
+              # Notebooks must import the pipeline, not reimplement it.
+              assert required_import in code, f"{path} does not import via {required_import!r}"
+              print(f"{path}: OK ({len(cells)} cells)")
+          PY
+
+      - name: Check the shipped config loads
+        run: |
+          python -c "
+          from scanner.config import Config
+          c = Config.load()
+          assert c.is_enabled('bse') and c.is_enabled('nse')
+          print('config OK:', sorted(c.sources))
+          "
