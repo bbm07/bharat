@@ -9,7 +9,7 @@ that plausibly move the stock — while suppressing procedural/compliance noise.
 |-------|-------------------------------------------|-------------|
 | 1 | Data ingestion (BSE + NSE announcements) | **built** |
 | 2 | Event classifier (`event_type` + tier) | **built** (rules; LLM pass pending) |
-| 3 | Materiality scoring vs fundamentals | not started |
+| 3 | Materiality scoring vs fundamentals | **built** (uncalibrated — see Layer 6) |
 | 4 | Watchlist match + ranking | not started |
 | 5 | Markdown / JSON / CSV feed + dashboard | not started |
 | 6 | Event-study backtest (CAR validation) | not started |
@@ -34,20 +34,25 @@ python -m scanner.cli --date today
 # ingest + classify (Layer 2 tier breakdown)
 python -m scanner.cli --date today --classify
 
+# ingest + classify + score (Layer 3 ranked feed)
+python -m scanner.cli --date today --score
+
 # a range, one source, no files written
 python -m scanner.cli --from 2026-07-01 --to 2026-07-29 --source bse --dry-run
 
 # offline demo: recorded payloads through the real pipeline
 python scripts/replay_fixtures.py
-python scripts/replay_fixtures.py --classify     # + Layer 2 verdicts
-python scripts/replay_fixtures.py --fail-nse     # shows graceful degradation
+python scripts/replay_fixtures.py --classify              # + Layer 2 verdicts
+python scripts/replay_fixtures.py --score                 # + Layer 3 ranked feed
+python scripts/replay_fixtures.py --score --no-fundamentals   # shows the unsized path
+python scripts/replay_fixtures.py --fail-nse              # shows graceful degradation
 ```
 
 Exit code is **0** for a complete run and **1** for an incomplete one, so a scheduled
 job surfaces a gap instead of recording an empty day.
 
-Notebooks (`notebooks/01_layer1_ingestion.ipynb`, `notebooks/02_layer2_classifier.ipynb`) are
-exploration only. They import the same modules as the CLI; nothing is reimplemented there.
+Notebooks (`01_layer1_ingestion`, `02_layer2_classifier`, `03_layer3_scoring` in `notebooks/`)
+are exploration only. They import the same modules as the CLI; nothing is reimplemented there.
 
 ## Layer 1 — the normalised schema
 
@@ -188,11 +193,100 @@ extra row to review.
 - **Confidence is assigned, not calibrated.** 0.90 and 0.60 are engineering judgements, not
   measured hit rates. Layer 6 is where they get tested.
 
+## Layer 3 — materiality scoring
+
+```
+score = sign(direction) * clamp(base_weight * magnitude * surprise * reliability, 0, 100)
+```
+
+`score_all(classified, store, weights)` (`scanner/score/`) produces a signed score in
+[-100, +100], a confidence, and a rationale that **states the numbers it used**. Every score
+carries its arithmetic on `Score.components`, so a disputed number can be traced rather than
+re-derived.
+
+### Why this layer exists
+
+Layer 2 says "order win". That is not a signal. The same ₹4,250 crore order:
+
+| Company | Annual revenue | Order / revenue | Score |
+|---------|---------------:|----------------:|------:|
+| RELIANCE | ₹10,05,000 cr | 0.4% | **+13** |
+| LT | ₹2,46,000 cr | 1.7% | **+25** |
+| SMALLCAP | ₹760 cr | 559% | **+100** |
+
+Identical text, identical Tier A `order_win` label, scores from 13 to 100.
+
+### Magnitude bases
+
+| Event | Sized against |
+|-------|---------------|
+| order win / loss | annual revenue, blended with order book where tracked |
+| M&A, capex, debt | market cap |
+| fundraise | explicit dilution %, else raise / market cap |
+| pledge, promoter stake | change in percentage points |
+| rating action | notch delta, ×1.35 if it crosses the investment-grade boundary |
+| auditor, management, regulatory | no ratio — severity is not proportional to company size |
+
+### Missing fundamentals are reported, never assumed
+
+The direct analogue of Layer 1's "a fetch failure is never no-events":
+
+- A basis applies but the denominator is absent → the multiplier is an explicit
+  `MAGNITUDE_UNKNOWN` (**0.7**, deliberately below 1.0 so an unsized event ranks *below* an
+  equivalent one we could size), confidence is multiplied by 0.6, and `magnitude_known=False`
+  with `"magnitude unknown"` in `Score.notes`.
+- An event with no ratio basis at all is *not* marked unknown — nothing was missing.
+- `score_summary()` reports `magnitude_unknown_rate`. A high rate means the scores are mostly
+  base weights wearing a magnitude costume, and the fix is fundamentals coverage, not weights.
+
+Same discipline on currency: a USD figure is left **unconverted** unless `scoring.usd_inr` is
+set, because guessing the rate would silently set the magnitude the score rests on. Reading
+USD as INR understates by ~83x.
+
+### Direction
+
+`+1 / -1 / 0`, from event type plus text cues — the same exchange category covers pledge
+*creation* (negative) and *release* (positive), resignation and appointment, shutdown and
+restart. Ambiguous (0) is a real answer: a fundraise is dilution *and* growth capital, so it
+scores 0 and shows as directionally unresolved rather than being suppressed. Conflicting cues
+also resolve to ambiguous instead of picking a side.
+
+Tier C and `UNKNOWN` score exactly 0 and never enter the ranked feed.
+
+### Fundamentals input
+
+A Screener.in CSV export at `scoring.fundamentals_csv` (default `data/fundamentals.csv`).
+Headers are matched through an alias table, so "Sales"/"Revenue", "Operating Profit"/"EBITDA",
+"Cash from Operations"/"CFO" all load. Blank cells stay `None`, never 0.0 — an unknown revenue
+and a revenue of zero are different facts and only one is a valid denominator. A missing file
+logs a warning and yields an empty store; the pipeline still runs and reports every magnitude
+as unknown.
+
+### This layer is not calibrated
+
+Base weights, curve breakpoints and the 1.2× surprise multiplier are engineering judgement.
+The ordering is plausible; whether it is *predictive* is unknown until Layer 6 runs an event
+study. Specific known weaknesses:
+
+- **Amount extraction is a heuristic** — the largest rupee figure in the text. Wrong when a
+  filing quotes a bigger unrelated number (total project cost, cumulative order book). The
+  extracted value is echoed in every rationale so errors are visible.
+- **Surprise is a placeholder.** Real surprise needs consensus estimates, which this pipeline
+  has no source for. What exists is a keyword cue worth a fixed 1.2×.
+- **Results scoring is thin.** CFO/EBITDA is available on `Fundamentals`, but results filings
+  put the numbers in an attached PDF that nothing parses yet, so a results event scores on
+  base weight alone.
+- **Fundamentals go stale.** A CSV export carries no as-of date, and a six-month-old market
+  cap silently misprices every ratio computed against it.
+
 ## Config
 
 All tunables live in `config/config.yaml` — source toggles, timeouts, pagination limits,
-output directory, watchlist. Nothing tunable is hard-coded. Keys belonging to later layers
-(tier weights, the LLM flag) can be added now and round-trip untouched via `Config.extra`.
+output directory, watchlist, and the Layer 3 `scoring:` section (base weights per event type,
+tier fallbacks, `magnitude_unknown`, `fundamentals_csv`, optional `usd_inr`). Nothing tunable
+is hard-coded. Keys belonging to layers that do not exist yet round-trip untouched via
+`Config.extra`. An unknown event-type or tier name in `scoring:` degrades that one weight with
+a warning rather than reverting the whole section.
 
 ## Tests
 
@@ -200,7 +294,7 @@ output directory, watchlist. Nothing tunable is hard-coded. Keys belonging to la
 python -m pytest tests -q
 ```
 
-168 tests, fully offline — the adapters are driven by recorded exchange payloads in
+265 tests, fully offline — the adapters are driven by recorded exchange payloads in
 `tests/fixtures/`, so the suite never touches the network. Coverage is weighted toward the
 failure modes: proxy denials, HTML error pages served with HTTP 200, expired NSE cookies,
 mid-pagination timeouts, renamed fields, and the holiday-vs-outage distinction.
@@ -225,17 +319,11 @@ asserts it lands in Tier C from both exchanges, driven from the raw payloads
   often lack `tzdata`.
 - `.py` is authoritative; `.ipynb` is for exploration and imports the same modules.
 
-## Next: Layer 3
+## Next: Layer 4
 
-Wire magnitude to Screener fundamentals and emit the signed score in [-100, +100]:
+Watchlist matching and ranking: split the ranked feed into *Watchlist* and *Market-wide*
+sections using `config.watchlist_symbols`. Note that BSE-only rows carry a scrip code and no
+NSE symbol, so matching needs the same multi-key lookup the fundamentals store uses.
 
-- order win: `order_value / annual_revenue` and `/ market_cap`, folding in book-to-bill and
-  OB/revenue where the stock is tracked
-- M&A and capex: `deal_value / market_cap`
-- fundraising: dilution % of equity
-- pledge: change in pledged % of promoter holding
-- rating: notch delta plus any investment-grade boundary crossing
-- results: surprise vs consensus where available, else YoY/QoQ on revenue, EBITDA margin, PAT
-  and **CFO/EBITDA** as the quality discriminator
-
-Direction (+1/−1/0) belongs there too, not in Layer 2.
+Then Layer 5 (markdown + JSON/CSV output) and Layer 6, which is the one that tells us whether
+any of the Layer 3 scoring has real edge.

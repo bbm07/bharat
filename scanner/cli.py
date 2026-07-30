@@ -32,6 +32,61 @@ def _parse_date(text: str) -> date:
     raise argparse.ArgumentTypeError(f"Unrecognised date {text!r} (use YYYY-MM-DD, 'today' or 'yesterday')")
 
 
+def _print_scores(announcements: list, config: Config) -> None:
+    """Layer 3 diagnostic: the ranked feed with each score's derivation.
+
+    Still not the daily report -- watchlist splitting is Layer 4 and formatting
+    is Layer 5. Imported locally so a plain Layer 1 run pays for neither.
+    """
+    from .classify import classify_all
+    from .score import FundamentalsStore, ScoringWeights, rank, score_all, score_summary
+
+    log = logging.getLogger("scanner.cli")
+    weights = ScoringWeights.from_config(config.scoring)
+    csv_path = config.fundamentals_csv
+    store = FundamentalsStore.from_csv(csv_path) if csv_path else None
+    if store is not None and len(store) == 0:
+        log.warning(
+            "No fundamentals loaded from %s -- magnitudes will be reported as unknown, "
+            "not assumed to be average",
+            csv_path,
+        )
+
+    scored = score_all(classify_all(announcements), store, weights)
+    summary = score_summary(scored)
+    ranked = rank(scored)
+
+    print()
+    print(
+        f"Scored {summary['total']}: {summary['ranked']} ranked "
+        f"({summary['positive']} positive, {summary['negative']} negative), "
+        f"{summary['zero_scored']} unranked (noise or unjudged)"
+    )
+    if summary["needed_magnitude"]:
+        print(
+            f"  magnitude unknown for {summary['magnitude_unknown']}/{summary['needed_magnitude']} "
+            f"events needing a denominator ({summary['magnitude_unknown_rate']:.0%}) -- "
+            f"these are flagged, not assumed average"
+        )
+    if summary["direction_unresolved"]:
+        print(f"  {summary['direction_unresolved']} directionally unresolved (scored 0, not suppressed)")
+    print(f"  mean confidence {summary['mean_confidence']:.2f}")
+
+    if not ranked:
+        print("\nNo ranked value events.")
+        return
+
+    print(f"\n{'SCORE':>7} {'CONF':>5} {'TICKER':12} {'EVENT_TYPE':24} RATIONALE")
+    for item in ranked:
+        ann, cls, score = item.announcement, item.classification, item.score
+        ticker = ann.nse_symbol or ann.bse_scrip_code or ann.company_name[:12]
+        flag = "" if score.magnitude_known else " [unsized]"
+        print(
+            f"{score.value:>+7.1f} {score.confidence:>5.2f} {ticker:12} "
+            f"{cls.event_type.value:24} {score.rationale}{flag}"
+        )
+
+
 def _print_classification(announcements: list) -> None:
     """Layer 2 diagnostic: tier breakdown and the value events found.
 
@@ -86,6 +141,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="run the Layer 2 rule-based classifier and print a tier breakdown (diagnostic; "
         "the ranked report is Layer 5)",
     )
+    p.add_argument(
+        "--score",
+        action="store_true",
+        help="run Layers 2+3 and print the ranked feed with each score's derivation "
+        "(diagnostic; the daily report is Layer 5). Implies --classify's work.",
+    )
     p.add_argument("--dry-run", action="store_true", help="fetch and summarise, write nothing")
     p.add_argument("--log-level", default=None, help="DEBUG/INFO/WARNING/ERROR")
     return p
@@ -135,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.classify:
         _print_classification(run.announcements)
+    if args.score:
+        _print_scores(run.announcements, config)
 
     if not args.dry_run:
         persist(run, args.output_dir or config.output_dir)

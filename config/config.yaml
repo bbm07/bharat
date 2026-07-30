@@ -30,6 +30,55 @@ ingestion:
   # Reserved for Layer 1 extensions (PDF text extraction, RSS feeds).
   fetch_attachment_text: false
 
+# Layer 3. These weights are engineering judgement, NOT calibration -- Layer 6
+# exists to test whether the |score| ordering matches realised abnormal returns.
+scoring:
+  # Screener.in CSV export. Missing file => every magnitude reported as unknown
+  # (never silently assumed to be average).
+  fundamentals_csv: data/fundamentals.csv
+
+  # Multiplier used when a magnitude basis applies but the fundamentals to
+  # compute it are absent. Below 1.0 on purpose: an event we could not size
+  # must rank below an equivalent one we could.
+  magnitude_unknown: 0.7
+
+  # No default FX rate. A USD figure is left unconverted rather than guessed,
+  # because the rate would silently set the magnitude. Set it to enable
+  # conversion of foreign-currency deal values.
+  # usd_inr: 83.5
+
+  # Per-event-type base weights. Anything omitted falls back to tier_weights.
+  base_weights:
+    auditor_issue: 75          # strongest single red flag in the taxonomy
+    demerger_spinoff: 65
+    guidance_change: 62
+    regulatory_legal: 62
+    results: 60
+    promoter_stake_change: 60
+    order_loss: 58             # losses reprice harder than equivalent wins
+    ma_acquisition: 58
+    pledge_change: 58
+    fundraise: 55
+    ma_divestment: 55
+    order_win: 52
+    rating_action: 50
+    management_change: 48
+    capex_expansion: 45
+    dividend_buyback: 45
+    block_bulk_deal: 40
+    plant_disruption: 35
+    related_party_transaction: 30
+    jv_partnership_mou: 25
+    debt_repayment_refinance: 28
+    investor_presentation: 22
+
+  # Fallback when an event type has no explicit weight above.
+  tier_weights:
+    A: 55
+    B: 28
+    C: 0        # noise scores zero whatever the numbers say
+    UNKNOWN: 0  # unjudged: flagged for review, never ranked
+
 output:
   directory: data/raw
 

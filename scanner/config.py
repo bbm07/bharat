@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "config.yaml"
 
-_LAYER1_KEYS = {"sources", "ingestion", "output", "watchlist", "logging"}
+_KNOWN_KEYS = {"sources", "ingestion", "output", "watchlist", "logging", "scoring"}
 
 
 @dataclass(slots=True)
@@ -40,6 +40,7 @@ class Config:
     sources: dict[str, SourceConfig] = field(default_factory=dict)
     ingestion: dict[str, Any] = field(default_factory=dict)
     output: dict[str, Any] = field(default_factory=dict)
+    scoring: dict[str, Any] = field(default_factory=dict)
     watchlist: list[str] = field(default_factory=list)
     logging_level: str = "INFO"
     extra: dict[str, Any] = field(default_factory=dict)
@@ -57,6 +58,12 @@ class Config:
     @property
     def output_dir(self) -> Path:
         return Path(self.output.get("directory", "data/raw"))
+
+    @property
+    def fundamentals_csv(self) -> Path | None:
+        """Path to the Screener export, if one is configured."""
+        raw = self.scoring.get("fundamentals_csv")
+        return Path(raw) if raw else None
 
     @property
     def watchlist_symbols(self) -> set[str]:
@@ -93,8 +100,9 @@ class Config:
             sources=sources,
             ingestion=dict(data.get("ingestion") or {}),
             output=dict(data.get("output") or {}),
+            scoring=dict(data.get("scoring") or {}),
             watchlist=list(data.get("watchlist") or []),
             logging_level=str((data.get("logging") or {}).get("level", "INFO")).upper(),
-            extra={k: v for k, v in data.items() if k not in _LAYER1_KEYS},
+            extra={k: v for k, v in data.items() if k not in _KNOWN_KEYS},
             path=cfg_path,
         )

@@ -114,6 +114,49 @@ def test_classify_is_off_by_default(monkeypatch, capsys):
     assert "Classified" not in capsys.readouterr().out
 
 
+def test_score_flag_prints_the_ranked_feed(monkeypatch, capsys):
+    order = ann(sid="ord", headline="Received a Letter of Award for an order worth Rs. 4,250 Crore.")
+    order.subcategory = "Award of Order / Receipt of Order"
+    order.nse_symbol = "RELIANCE"
+    noise = ann(sid="bm", headline="Intimation of Board Meeting.")
+    noise.subcategory = "Board Meeting Intimation"
+    monkeypatch.setattr("scanner.cli.build_sources", lambda cfg: [StubSource("BSE", [order, noise])])
+
+    main(["--date", "2026-07-29", "--score", "--dry-run"])
+    out = capsys.readouterr().out
+    assert "1 ranked" in out
+    assert "order_win" in out
+    assert "unranked (noise or unjudged)" in out
+
+
+def test_score_flag_reports_unsized_magnitudes(monkeypatch, capsys, caplog, tmp_path):
+    """A missing fundamentals file must be surfaced, not silently averaged."""
+    unknown = ann(sid="x", headline="Received an order worth Rs. 4,250 Crore.")
+    unknown.subcategory = "Award of Order / Receipt of Order"
+    unknown.nse_symbol = "GHOSTCO"
+    monkeypatch.setattr("scanner.cli.build_sources", lambda cfg: [StubSource("BSE", [unknown])])
+    monkeypatch.setattr(
+        "scanner.config.Config.fundamentals_csv",
+        property(lambda self: tmp_path / "absent.csv"),
+    )
+
+    with caplog.at_level("WARNING"):
+        main(["--date", "2026-07-29", "--score", "--dry-run"])
+
+    out = capsys.readouterr().out
+    assert "magnitude unknown for 1/1" in out
+    assert "these are flagged, not assumed average" in out
+    assert "[unsized]" in out
+    # and the operator gets a warning on the log, not just a line in the table
+    assert "not assumed to be average" in caplog.text
+
+
+def test_score_is_off_by_default(monkeypatch, capsys):
+    monkeypatch.setattr("scanner.cli.build_sources", lambda cfg: [StubSource("BSE", [ann()])])
+    main(["--date", "2026-07-29", "--dry-run"])
+    assert "Scored" not in capsys.readouterr().out
+
+
 def test_parser_rejects_unknown_source():
     with pytest.raises(SystemExit):
         build_parser().parse_args(["--source", "mcx"])

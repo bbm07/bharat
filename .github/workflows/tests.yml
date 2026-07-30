@@ -145,6 +145,54 @@ jobs:
           print("calibration OK:", coverage_summary(items)["tier_counts"])
           PY
 
+      # Layer 3's discipline, guarded end-to-end: the same order must score
+      # differently against different fundamentals, and a missing denominator
+      # must be reported rather than assumed to be neutral.
+      - name: Verify magnitude scales with fundamentals and unknowns are flagged
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path[:0] = ["scripts", "tests", "."]
+          from scanner.classify import classify_all
+          from scanner.config import Config
+          from scanner.models import Announcement
+          from scanner.score import FundamentalsStore, ScoringWeights, score_one
+          from scanner.score import weights as W
+
+          config = Config.load()
+          weights = ScoringWeights.from_config(config.scoring)
+          store = FundamentalsStore.from_csv("tests/fixtures/fundamentals_sample.csv")
+          assert len(store) > 0, "fundamentals fixture failed to load"
+
+          ORDER = "Received a Letter of Award for an order worth Rs. 4,250 Crore."
+
+          def score_for(symbol, fundamentals="lookup"):
+              a = Announcement(source="NSE", source_id=symbol, source_reliability=1.0,
+                               company_name=symbol, nse_symbol=symbol,
+                               subcategory="Award of Order / Receipt of Order", headline=ORDER)
+              item = classify_all([a])[0]
+              f = store.get(symbol=symbol) if fundamentals == "lookup" else fundamentals
+              return score_one(item, f, weights)
+
+          big, mid, small = (score_for(s) for s in ("RELIANCE", "LT", "SMALLCAP"))
+          assert big.value < mid.value < small.value, (big.value, mid.value, small.value)
+          assert big.value < 20, f"0.4% of revenue should not score high, got {big.value}"
+          assert small.value == 100.0, small.value
+          for s in (big, mid, small):
+              assert -100.0 <= s.value <= 100.0
+              assert s.magnitude_known
+
+          # Missing fundamentals: explicitly NOT the neutral 1.0.
+          unsized = score_for("GHOST", fundamentals=None)
+          assert unsized.magnitude_known is False
+          assert "magnitude unknown" in unsized.notes
+          assert unsized.components["magnitude_multiplier"] == W.MAGNITUDE_UNKNOWN
+          assert unsized.components["magnitude_multiplier"] < 1.0
+          assert unsized.confidence < mid.confidence
+          print(f"magnitude OK: reliance={big.value:+.1f} lt={mid.value:+.1f} "
+                f"small={small.value:+.1f} unsized={unsized.value:+.1f}")
+          PY
+
       - name: Validate the notebooks parse and import the shared modules
         run: |
           python - <<'PY'
@@ -153,6 +201,7 @@ jobs:
           expected = {
               "notebooks/01_layer1_ingestion.ipynb": "from scanner.ingest import",
               "notebooks/02_layer2_classifier.ipynb": "from scanner.classify import",
+              "notebooks/03_layer3_scoring.ipynb": "from scanner.score import",
           }
           found = sorted(str(p) for p in pathlib.Path("notebooks").glob("*.ipynb"))
           assert found == sorted(expected), f"unexpected notebook set: {found}"

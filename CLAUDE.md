@@ -18,7 +18,8 @@ pip install -r requirements.txt
 python -m pytest tests -q               # full suite, offline, ~0.5s
 python -m scanner.cli --date today                 # live Layer 1 pull
 python -m scanner.cli --date today --classify      # + Layer 2 tier breakdown
-python scripts/replay_fixtures.py --classify       # offline demo over recorded payloads
+python -m scanner.cli --date today --score         # + Layer 3 ranked feed
+python scripts/replay_fixtures.py --score          # offline demo over recorded payloads
 ```
 
 CI is `.github/workflows/tests.yml` (Linux + Windows, Python 3.11/3.13, plus a cp1252
@@ -27,12 +28,12 @@ configured yet.
 
 ## Architecture
 
-Six layers, built one at a time. Layers 1 and 2 exist today.
+Six layers, built one at a time. Layers 1-3 exist today.
 
 ```
 Layer 1  Data ingestion      → scanner/sources/{bse,nse}.py → scanner/ingest.py
 Layer 2  Event classifier    → scanner/classify/ (rules; LLM pass still behind a config flag)
-Layer 3  Materiality scoring → signed score in [-100,+100] from magnitude vs fundamentals
+Layer 3  Materiality scoring → scanner/score/ (signed [-100,+100]; uncalibrated)
 Layer 4  Watchlist match     → filter + rank
 Layer 5  Output              → markdown + JSON/CSV feed, optional dashboard
 Layer 6  Validation          → event-study backtest (CAR over [-1,+5] days)
@@ -63,6 +64,15 @@ Adding a rule: prefer a `CATEGORY_RULES` entry over a keyword — the exchange's
 better signal than free-text guessing. Only add to `AMBIGUOUS_RULES` when the code genuinely
 cannot settle the tier on its own.
 
+Layer 3 module map:
+
+- `scanner/score/amounts.py` — money/percent/rating-notch extraction; everything monetary
+  normalises to **INR crore**.
+- `scanner/score/fundamentals.py` — `Fundamentals` + `FundamentalsStore` (Screener CSV).
+- `scanner/score/weights.py` — base weights, magnitude curves, surprise cues.
+- `scanner/score/direction.py` — the +1/-1/0 call.
+- `scanner/score/engine.py` — the formula, `Score`, `rank()`, `score_summary()`.
+
 ## Conventions that must hold
 
 - **`encoding="utf-8"` on every file read and write.** Route I/O through
@@ -78,6 +88,16 @@ cannot settle the tier on its own.
 - **An unrecognised filing is not noise.** `Tier.UNKNOWN` exists so unclassified disclosures
   surface with `needs_review=True` instead of being silently filed as Tier C. Never default
   unknowns into the suppressed bucket, and keep reporting `unknown_rate`.
+- **Missing fundamentals are not a magnitude of 1.0.** The Layer 3 analogue of the rule above.
+  When a magnitude basis applies but the denominator is absent, use the explicit
+  `MAGNITUDE_UNKNOWN` (below 1.0), drop confidence, set `magnitude_known=False`, and keep
+  reporting `magnitude_unknown_rate`. Never let a missing denominator become a neutral
+  multiplier — that produces a confident-looking number with nothing behind it. Same for FX:
+  do not guess a rate to convert a foreign-currency deal value.
+- **Blank spreadsheet cells stay `None`, never 0.0.** An unknown revenue and a revenue of zero
+  are different facts; only one is a valid denominator.
+- **Keep classification and scoring separate.** Layer 3 reads Layer 2's verdict and never
+  re-classifies; Layer 2 emits no score or direction.
 - **Keywords must not escalate an unambiguous Tier C code.** Compliance boilerplate mentions
   material-sounding words ("...after declaration of financial results"). Only rules listed in
   `AMBIGUOUS_RULES` may be re-tiered by text. The one exception is the internal-reorg

@@ -37,6 +37,10 @@ from scanner.sources.nse import NSEAnnouncementSource  # noqa: E402
 DAY = date(2026, 7, 29)
 
 
+def direction_word(direction: int) -> str:
+    return {1: "positive", -1: "negative"}.get(direction, "ambiguous")
+
+
 def bse_source() -> BSEAnnouncementSource:
     pages = [load_fixture("bse_announcements_page1.json"), load_fixture("bse_announcements_page2.json")]
 
@@ -67,6 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--output-dir", default=None, help="write a snapshot here (default: don't write)")
     p.add_argument("--fail-nse", action="store_true", help="simulate NSE being down, to show degradation")
     p.add_argument("--classify", action="store_true", help="also run the Layer 2 classifier over the result")
+    p.add_argument("--score", action="store_true", help="also run Layer 3 scoring (implies --classify)")
+    p.add_argument(
+        "--no-fundamentals",
+        action="store_true",
+        help="score without a fundamentals file, to show how unsized magnitudes are reported",
+    )
     p.add_argument("--log-level", default="WARNING")
     args = p.parse_args(argv)
 
@@ -93,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
     if sample is not None:
         print(json.dumps(sample.to_dict(), indent=2, ensure_ascii=False, default=str))
 
-    if args.classify:
+    if args.classify or args.score:
         from scanner.classify import classify_all, coverage_summary
 
         items = classify_all(run.announcements)
@@ -119,6 +129,47 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  {ann.source} {ann.nse_symbol or ann.bse_scrip_code} -> "
                       f"tier {item.classification.tier.value}, {item.classification.event_type.value}")
                 print(f"    {item.classification.rationale}")
+
+    if args.score:
+        # Config is imported at module scope; a local import here would shadow it
+        # for the whole function and break the ingestion call above.
+        from scanner.score import FundamentalsStore, ScoringWeights, rank, score_all, score_summary
+
+        config = Config.load()
+        weights = ScoringWeights.from_config(config.scoring)
+        store = (
+            None
+            if args.no_fundamentals
+            else FundamentalsStore.from_csv(ROOT / "tests" / "fixtures" / "fundamentals_sample.csv")
+        )
+
+        scored = score_all(items, store, weights)
+        print("\n" + "=" * 100)
+        print(
+            "Layer 3 scoring"
+            + (" (no fundamentals -- magnitudes reported as unknown)" if args.no_fundamentals else "")
+            + "\n"
+        )
+        header = f"{'SCORE':>7} {'CONF':>5} {'DIR':>9} {'TICKER':11} {'EVENT_TYPE':22} {'BASIS':13} SIZED"
+        print(header)
+        print("-" * len(header))
+        for item in rank(scored):
+            ann, cls, sc = item.announcement, item.classification, item.score
+            ticker = ann.nse_symbol or ann.bse_scrip_code or "-"
+            print(
+                f"{sc.value:>+7.1f} {sc.confidence:>5.2f} {direction_word(sc.direction):>9} {ticker:11} "
+                f"{cls.event_type.value:22} {str(sc.magnitude_basis or '-'):13} "
+                f"{'yes' if sc.magnitude_known else 'NO'}"
+            )
+
+        print("\nSummary:\n")
+        print(json.dumps(score_summary(scored), indent=2))
+
+        print("\nWhy the numbers matter (rationales carry the arithmetic):\n")
+        for item in rank(scored):
+            ticker = item.announcement.nse_symbol or item.announcement.bse_scrip_code
+            print(f"  {ticker} ({item.score.value:+.1f}):")
+            print(f"    {item.score.rationale}")
 
     print("\nRun manifest:\n")
     print(json.dumps(run.manifest(), indent=2))

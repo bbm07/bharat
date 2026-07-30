@@ -153,7 +153,8 @@ def test_config_round_trips_yaml(tmp_path):
         "  nse:\n    enabled: true\n    timeout_seconds: 45\n"
         "output:\n  directory: out/raw\n"
         "watchlist:\n  - reliance\n  - LT\n"
-        "scoring:\n  tier_weights:\n    A: 70\n",  # a future-layer key
+        "scoring:\n  tier_weights:\n    A: 70\n"
+        "backtest:\n  car_window: [-1, 5]\n",  # a not-yet-built layer's key
         encoding="utf-8",
     )
     cfg = Config.load(cfg_file)
@@ -163,8 +164,10 @@ def test_config_round_trips_yaml(tmp_path):
     assert cfg.source("nse").timeout_seconds == 45.0
     assert cfg.output_dir.as_posix() == "out/raw"
     assert cfg.watchlist_symbols == {"RELIANCE", "LT"}
-    # keys for later layers survive without this loader knowing them
-    assert cfg.extra["scoring"]["tier_weights"]["A"] == 70
+    # Layer 3's section is parsed onto its own field...
+    assert cfg.scoring["tier_weights"]["A"] == 70
+    # ...while keys for layers that do not exist yet still survive untouched.
+    assert cfg.extra["backtest"]["car_window"] == [-1, 5]
 
 
 def test_missing_config_falls_back_to_defaults(tmp_path):
