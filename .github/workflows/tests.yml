@@ -109,20 +109,66 @@ jobs:
           print("degradation OK")
           PY
 
-      - name: Validate the notebook parses and imports the shared modules
+      # The calibration case is the acceptance criterion for Layer 2, so it is
+      # guarded end-to-end -- recorded payload through normalisation to tier --
+      # not just in the classifier's own unit tests.
+      - name: Verify the calibration case classifies as Tier C
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path[:0] = ["scripts", "tests", "."]
+          from datetime import date
+          from replay_fixtures import bse_source, nse_source, DAY
+          from scanner.classify import classify_all, coverage_summary, EventType, Tier
+          from scanner.config import Config
+          from scanner.ingest import run_ingestion
+
+          run = run_ingestion(Config(), DAY, DAY, sources=[bse_source(), nse_source()])
+          assert run.complete, run.summary_lines()
+          items = classify_all(run.announcements)
+
+          reorgs = [i for i in items if i.classification.is_wholly_owned_internal_reorg]
+          assert len(reorgs) == 2, f"expected the NTPC filing from both exchanges, got {len(reorgs)}"
+          assert {i.announcement.source for i in reorgs} == {"BSE", "NSE"}
+          for item in reorgs:
+              assert item.classification.tier is Tier.C, item.classification
+              assert item.classification.event_type is EventType.INTERNAL_REORG_WOS
+
+          # No "Scheme of Arrangement" row may leak into Tier A on this day.
+          for item in items:
+              if "scheme of arrangement" in item.announcement.subcategory.lower():
+                  assert item.classification.tier is Tier.C, item.announcement.headline
+
+          # And the real value events must survive the filter.
+          kept = {i.classification.event_type for i in items if i.classification.is_value_event}
+          assert EventType.ORDER_WIN in kept and EventType.RATING_ACTION in kept, kept
+          print("calibration OK:", coverage_summary(items)["tier_counts"])
+          PY
+
+      - name: Validate the notebooks parse and import the shared modules
         run: |
           python - <<'PY'
           import json, pathlib
-          nb = json.loads(pathlib.Path("notebooks/01_layer1_ingestion.ipynb").read_text(encoding="utf-8"))
-          code = "\n".join(
-              "".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"
-          )
-          for cell in nb["cells"]:
-              if cell["cell_type"] == "code":
-                  assert "outputs" in cell and "execution_count" in cell, "malformed code cell"
-          # The notebook must import the pipeline, not reimplement it.
-          assert "from scanner.ingest import" in code, "notebook does not import scanner.ingest"
-          print(f"notebook OK: {len(nb['cells'])} cells")
+
+          expected = {
+              "notebooks/01_layer1_ingestion.ipynb": "from scanner.ingest import",
+              "notebooks/02_layer2_classifier.ipynb": "from scanner.classify import",
+          }
+          found = sorted(str(p) for p in pathlib.Path("notebooks").glob("*.ipynb"))
+          assert found == sorted(expected), f"unexpected notebook set: {found}"
+
+          for path, required_import in expected.items():
+              nb = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+              cells = nb["cells"]
+              for cell in cells:
+                  if cell["cell_type"] == "code":
+                      assert "outputs" in cell and "execution_count" in cell, f"malformed cell in {path}"
+                      # Fail on a syntax error rather than waiting for a human to run it.
+                      compile("".join(cell["source"]), path, "exec")
+              code = "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
+              # Notebooks must import the pipeline, not reimplement it.
+              assert required_import in code, f"{path} does not import via {required_import!r}"
+              print(f"{path}: OK ({len(cells)} cells)")
           PY
 
       - name: Check the shipped config loads

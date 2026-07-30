@@ -85,6 +85,35 @@ def test_defaults_to_today_in_ist(monkeypatch, capsys):
     assert captured["from"] == captured["to"] == datetime.now(IST).date()
 
 
+def test_classify_flag_prints_tier_breakdown(monkeypatch, capsys):
+    order = ann(sid="ord", headline="The Company has received an order worth Rs. 900 Crore from NHAI.")
+    order.subcategory = "Award of Order / Receipt of Order"
+    noise = ann(sid="bm", headline="Intimation of Board Meeting to be held on 05 August 2026.")
+    noise.subcategory = "Board Meeting Intimation"
+    monkeypatch.setattr("scanner.cli.build_sources", lambda cfg: [StubSource("BSE", [order, noise])])
+
+    main(["--date", "2026-07-29", "--classify", "--dry-run"])
+    out = capsys.readouterr().out
+    assert "A=1" in out and "C=1" in out
+    assert "order_win" in out
+    assert "board_meeting" not in out  # noise is suppressed from the value-event list
+
+
+def test_classify_flag_reports_unknowns_as_unjudged(monkeypatch, capsys):
+    mystery = ann(sid="?", headline="Please find enclosed the document.")
+    monkeypatch.setattr("scanner.cli.build_sources", lambda cfg: [StubSource("BSE", [mystery])])
+    main(["--date", "2026-07-29", "--classify", "--dry-run"])
+    out = capsys.readouterr().out
+    assert "unknown=1" in out
+    assert "not suppressed" in out
+
+
+def test_classify_is_off_by_default(monkeypatch, capsys):
+    monkeypatch.setattr("scanner.cli.build_sources", lambda cfg: [StubSource("BSE", [ann()])])
+    main(["--date", "2026-07-29", "--dry-run"])
+    assert "Classified" not in capsys.readouterr().out
+
+
 def test_parser_rejects_unknown_source():
     with pytest.raises(SystemExit):
         build_parser().parse_args(["--source", "mcx"])

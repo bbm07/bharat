@@ -8,7 +8,7 @@ that plausibly move the stock — while suppressing procedural/compliance noise.
 | Layer | Scope | State |
 |-------|-------------------------------------------|-------------|
 | 1 | Data ingestion (BSE + NSE announcements) | **built** |
-| 2 | Event classifier (`event_type` + tier) | not started |
+| 2 | Event classifier (`event_type` + tier) | **built** (rules; LLM pass pending) |
 | 3 | Materiality scoring vs fundamentals | not started |
 | 4 | Watchlist match + ranking | not started |
 | 5 | Markdown / JSON / CSV feed + dashboard | not started |
@@ -31,19 +31,23 @@ older versions are untested.
 # one trading day, every source enabled in config
 python -m scanner.cli --date today
 
+# ingest + classify (Layer 2 tier breakdown)
+python -m scanner.cli --date today --classify
+
 # a range, one source, no files written
 python -m scanner.cli --from 2026-07-01 --to 2026-07-29 --source bse --dry-run
 
 # offline demo: recorded payloads through the real pipeline
 python scripts/replay_fixtures.py
-python scripts/replay_fixtures.py --fail-nse    # shows graceful degradation
+python scripts/replay_fixtures.py --classify     # + Layer 2 verdicts
+python scripts/replay_fixtures.py --fail-nse     # shows graceful degradation
 ```
 
 Exit code is **0** for a complete run and **1** for an incomplete one, so a scheduled
 job surfaces a gap instead of recording an empty day.
 
-Notebook: `notebooks/01_layer1_ingestion.ipynb` — exploration only. It imports the same
-modules as the CLI; nothing is reimplemented there.
+Notebooks (`notebooks/01_layer1_ingestion.ipynb`, `notebooks/02_layer2_classifier.ipynb`) are
+exploration only. They import the same modules as the CLI; nothing is reimplemented there.
 
 ## Layer 1 — the normalised schema
 
@@ -119,6 +123,71 @@ inconclusive. Reliable linking needs ISIN/symbol mapping plus fuzzy text compari
 deliberately left downstream. Layer 1 keeps both copies, since they carry different
 category codes and Layer 2 may want each.
 
+## Layer 2 — the classifier
+
+`classify(announcement) -> Classification` (`scanner/classify/`). Produces an `event_type`
+and a `tier`, plus confidence, a one-line rationale, the rules that fired, and the matched
+evidence. It deliberately produces **no score and no direction** — that is Layer 3. Keeping
+"is this a real event?" apart from "how big, which way?" is what stops the two collapsing into
+one unfalsifiable heuristic.
+
+| Tier | Meaning |
+|------|---------|
+| A | high price-materiality — true value events |
+| B | conditional — materiality depends on the content |
+| C | procedural noise, suppressed by default |
+| `UNKNOWN` | unrecognised — flagged for review, **not** treated as noise |
+
+`UNKNOWN` is a separate tier on purpose. Defaulting unrecognised filings to Tier C would hide
+real events behind a plausible-looking filter, so they surface with `needs_review=True` and
+`coverage_summary()` reports the `unknown_rate` rather than burying it.
+
+### Precedence
+
+1. **The internal-reorg suppressor** — overrides everything, including a Tier A category code.
+2. **Exchange category/subcategory codes** — authoritative for tier (confidence 0.90).
+3. **Keyword patterns** over headline/body — only where step 2 is silent or gives a
+   known-ambiguous answer (confidence 0.60).
+
+Keywords are **not** allowed to escalate an unambiguous Tier C code. A trading-window notice
+legitimately reads "... until 48 hours after declaration of financial results"; letting a
+`results` keyword upgrade that would manufacture a value event out of compliance boilerplate.
+Only `AMBIGUOUS_RULES` — "Scheme of Arrangement", "Outcome of Board Meeting", "Acquisition" —
+lets the text re-tier the verdict. Ambiguity is keyed on the *rule* that matched, not the event
+type it produces, because "Board Meeting Intimation" and "Outcome of Board Meeting" share a
+type but not a reliability.
+
+### The calibration case
+
+An in-principle approval to merge two **wholly-owned step-down subsidiaries** into the parent's
+material WOS is Tier C: no economic interest changes hands, nothing leaves the consolidation
+boundary, zero impact on consolidated revenue/EBITDA/cash/order book.
+
+What makes it hard is that the exchange files it under "Scheme of Arrangement", which on its own
+maps to a Tier A demerger — so the suppressor has to override the exchange's own code. It is
+asserted end-to-end from the recorded payloads (both exchanges, different wording) in
+`tests/test_pipeline_layer2.py` and again in CI.
+
+The mirror-image failure is worse and is guarded too: a genuine third-party acquisition also
+says "wholly-owned" ("...pursuant to which Alpha will become a wholly-owned subsidiary"). The
+suppressor therefore requires a merger/scheme *context* alongside the wholly-owned signal, and
+stands down when third-party deal markers appear. When both readings are live the filing
+resolves **upward** to Tier A and is flagged — a missed acquisition costs far more than one
+extra row to review.
+
+### What this layer does not do
+
+- **No magnitude.** "Order win" says nothing about ₹5 crore vs ₹5,000 crore. A Tier A label is
+  a *candidate*, not a signal.
+- **Coverage is unproven on live data.** The fixture day classifies with zero unknowns, but
+  that is 12 rows chosen to exercise specific paths. The real `unknown_rate` on a full market
+  day is unmeasured — section 4 of the Layer 2 notebook is how you measure it.
+- **Body text is often absent.** Where the substance is in an attached PDF the classifier sees
+  only the headline; `attachment_url` is captured for the second pass to fetch.
+- **Tier B is undifferentiated.** "Material only if it contains new numbers" needs the PDF read.
+- **Confidence is assigned, not calibrated.** 0.90 and 0.60 are engineering judgements, not
+  measured hit rates. Layer 6 is where they get tested.
+
 ## Config
 
 All tunables live in `config/config.yaml` — source toggles, timeouts, pagination limits,
@@ -131,7 +200,7 @@ output directory, watchlist. Nothing tunable is hard-coded. Keys belonging to la
 python -m pytest tests -q
 ```
 
-97 tests, fully offline — the adapters are driven by recorded exchange payloads in
+168 tests, fully offline — the adapters are driven by recorded exchange payloads in
 `tests/fixtures/`, so the suite never touches the network. Coverage is weighted toward the
 failure modes: proxy denials, HTML error pages served with HTTP 200, expired NSE cookies,
 mid-pagination timeouts, renamed fields, and the holiday-vs-outage distinction.
@@ -143,10 +212,10 @@ cp1252 crash fails in CI rather than on a user's machine. A second job replays t
 recorded payloads end-to-end and asserts both that a healthy run is `complete` with zero
 unparsed rows, and that a dead source produces an `_INCOMPLETE` snapshot.
 
-The fixtures include the **wholly-owned step-down subsidiary merger** calibration case, and
-a test asserts the phrases marking it as an internal reorganisation survive normalisation —
-Layer 1 does not classify, but if that evidence were lost no downstream classifier could
-tier it as noise.
+The fixtures include the **wholly-owned step-down subsidiary merger** calibration case. Layer 1
+asserts the phrases marking it as an internal reorganisation survive normalisation; Layer 2
+asserts it lands in Tier C from both exchanges, driven from the raw payloads
+(`tests/test_pipeline_layer2.py`).
 
 ## Engineering constraints
 
@@ -156,10 +225,17 @@ tier it as noise.
   often lack `tzdata`.
 - `.py` is authoritative; `.ipynb` is for exploration and imports the same modules.
 
-## Next: Layer 2
+## Next: Layer 3
 
-Build the rule-based first pass off the `subcategory` distribution (section 2 of the
-notebook produces it). The acceptance test is already fixed: the NTPC-style in-principle
-merger of wholly-owned step-down subsidiaries must land in **Tier C** — no economic
-interest changes hands, nothing leaves the consolidation boundary, zero impact on
-consolidated revenue/EBITDA/cash/order book.
+Wire magnitude to Screener fundamentals and emit the signed score in [-100, +100]:
+
+- order win: `order_value / annual_revenue` and `/ market_cap`, folding in book-to-bill and
+  OB/revenue where the stock is tracked
+- M&A and capex: `deal_value / market_cap`
+- fundraising: dilution % of equity
+- pledge: change in pledged % of promoter holding
+- rating: notch delta plus any investment-grade boundary crossing
+- results: surprise vs consensus where available, else YoY/QoQ on revenue, EBITDA margin, PAT
+  and **CFO/EBITDA** as the quality discriminator
+
+Direction (+1/−1/0) belongs there too, not in Layer 2.

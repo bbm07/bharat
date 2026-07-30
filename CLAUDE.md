@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **bharat** (GitHub: `bbm07/bharat`) is a Python system that scans Indian listed-company
 disclosures and news and surfaces the **value events** — announcements that plausibly move
 the stock — filtering out procedural/compliance noise. See `README.md` for the layer status
-table and the Layer 1 schema.
+table, the Layer 1 schema and the Layer 2 precedence rules.
 
 `stock-analyzer.html` is a pre-existing standalone browser tool, unrelated to the pipeline.
 
@@ -16,8 +16,9 @@ table and the Layer 1 schema.
 ```bash
 pip install -r requirements.txt
 python -m pytest tests -q               # full suite, offline, ~0.5s
-python -m scanner.cli --date today      # live Layer 1 pull
-python scripts/replay_fixtures.py       # offline demo over recorded payloads
+python -m scanner.cli --date today                 # live Layer 1 pull
+python -m scanner.cli --date today --classify      # + Layer 2 tier breakdown
+python scripts/replay_fixtures.py --classify       # offline demo over recorded payloads
 ```
 
 CI is `.github/workflows/tests.yml` (Linux + Windows, Python 3.11/3.13, plus a cp1252
@@ -26,11 +27,11 @@ configured yet.
 
 ## Architecture
 
-Six layers, built one at a time. Only Layer 1 exists today.
+Six layers, built one at a time. Layers 1 and 2 exist today.
 
 ```
 Layer 1  Data ingestion      → scanner/sources/{bse,nse}.py → scanner/ingest.py
-Layer 2  Event classifier    → event_type + tier (rules first, LLM behind a config flag)
+Layer 2  Event classifier    → scanner/classify/ (rules; LLM pass still behind a config flag)
 Layer 3  Materiality scoring → signed score in [-100,+100] from magnitude vs fundamentals
 Layer 4  Watchlist match     → filter + rank
 Layer 5  Output              → markdown + JSON/CSV feed, optional dashboard
@@ -51,6 +52,17 @@ Layer 1 module map:
 - `scanner/ingest.py` — runs the sources, merges, dedupes, persists snapshots.
 - `scanner/config.py` — YAML loading; unknown keys survive on `Config.extra`.
 
+Layer 2 module map:
+
+- `scanner/classify/taxonomy.py` — `EventType`, `Tier`, `TIER_OF`, `RATIONALE`, `Classification`.
+- `scanner/classify/rules.py` — the internal-reorg suppressor, `CATEGORY_RULES`,
+  `KEYWORD_RULES`, and `AMBIGUOUS_RULES` (the only codes text may re-tier).
+- `scanner/classify/engine.py` — precedence resolution and the aggregate helpers.
+
+Adding a rule: prefer a `CATEGORY_RULES` entry over a keyword — the exchange's own code is a
+better signal than free-text guessing. Only add to `AMBIGUOUS_RULES` when the code genuinely
+cannot settle the tier on its own.
+
 ## Conventions that must hold
 
 - **`encoding="utf-8"` on every file read and write.** Route I/O through
@@ -61,7 +73,15 @@ Layer 1 module map:
   `IngestRun.complete`, never on `len(announcements)`. Never cache a transient failure as
   a permanent state.
 - **Preserve exchange category codes verbatim.** `category`/`subcategory` are Layer 2's
-  first-pass tier signal — do not clean, title-case or normalise them.
+  first-pass tier signal — do not clean, title-case or normalise them. Layer 2 normalises
+  only a local copy at match time (`rules.normalise`); it never mutates the record.
+- **An unrecognised filing is not noise.** `Tier.UNKNOWN` exists so unclassified disclosures
+  surface with `needs_review=True` instead of being silently filed as Tier C. Never default
+  unknowns into the suppressed bucket, and keep reporting `unknown_rate`.
+- **Keywords must not escalate an unambiguous Tier C code.** Compliance boilerplate mentions
+  material-sounding words ("...after declaration of financial results"). Only rules listed in
+  `AMBIGUOUS_RULES` may be re-tiered by text. The one exception is the internal-reorg
+  suppressor, which outranks everything.
 - **Keep `raw`.** Retaining the source payload lets a schema change be re-normalised from
   disk instead of re-fetched.
 - **Config-driven.** Watchlist, tier weights, source toggles and the LLM flag live in
@@ -82,6 +102,13 @@ leaves the consolidation boundary, zero impact on consolidated revenue/EBITDA/ca
 book. The classifier must not flag it as material. It is present in `tests/fixtures/` from
 Layer 1 onward, and any LLM pass must be prompted to down-classify internal
 reorganisations of wholly-owned entities.
+
+The suppressor that handles it (`rules.detect_internal_reorg`) requires a merger/scheme
+*context* **and** a wholly-owned signal, and stands down when third-party deal markers appear —
+otherwise it would swallow a genuine acquisition that happens to say "will become a
+wholly-owned subsidiary". When both readings are live, resolve **upward** to Tier A and flag
+it: a missed acquisition costs far more than one extra row to review. Guarded in
+`tests/test_classify.py` and end-to-end in `tests/test_pipeline_layer2.py`.
 
 ## Honesty bar
 

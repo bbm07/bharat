@@ -66,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Replay recorded exchange payloads through Layer 1")
     p.add_argument("--output-dir", default=None, help="write a snapshot here (default: don't write)")
     p.add_argument("--fail-nse", action="store_true", help="simulate NSE being down, to show degradation")
+    p.add_argument("--classify", action="store_true", help="also run the Layer 2 classifier over the result")
     p.add_argument("--log-level", default="WARNING")
     args = p.parse_args(argv)
 
@@ -91,6 +92,33 @@ def main(argv: list[str] | None = None) -> int:
     sample = next((a for a in run.announcements if a.source == "BSE" and a.subcategory == "Scheme of Arrangement"), None)
     if sample is not None:
         print(json.dumps(sample.to_dict(), indent=2, ensure_ascii=False, default=str))
+
+    if args.classify:
+        from scanner.classify import classify_all, coverage_summary
+
+        items = classify_all(run.announcements)
+        print("\n" + "=" * 100)
+        print("Layer 2 classification\n")
+        header = f"{'TIER':5} {'SRC':4} {'TICKER':11} {'EVENT_TYPE':24} {'CONF':5} {'REVIEW':7} SUBCATEGORY"
+        print(header)
+        print("-" * len(header))
+        for item in sorted(items, key=lambda i: (i.classification.tier.value, i.announcement.source)):
+            cls, ann = item.classification, item.announcement
+            ticker = ann.nse_symbol or ann.bse_scrip_code or "-"
+            print(
+                f"{cls.tier.value:5} {ann.source:4} {ticker:11} {cls.event_type.value:24} "
+                f"{cls.confidence:<5.2f} {'yes' if cls.needs_review else '-':7} {ann.subcategory[:40]}"
+            )
+        print("\nCoverage:\n")
+        print(json.dumps(coverage_summary(items), indent=2))
+
+        print("\nThe calibration case:\n")
+        for item in items:
+            if item.classification.is_wholly_owned_internal_reorg:
+                ann = item.announcement
+                print(f"  {ann.source} {ann.nse_symbol or ann.bse_scrip_code} -> "
+                      f"tier {item.classification.tier.value}, {item.classification.event_type.value}")
+                print(f"    {item.classification.rationale}")
 
     print("\nRun manifest:\n")
     print(json.dumps(run.manifest(), indent=2))

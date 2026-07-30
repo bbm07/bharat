@@ -32,6 +32,41 @@ def _parse_date(text: str) -> date:
     raise argparse.ArgumentTypeError(f"Unrecognised date {text!r} (use YYYY-MM-DD, 'today' or 'yesterday')")
 
 
+def _print_classification(announcements: list) -> None:
+    """Layer 2 diagnostic: tier breakdown and the value events found.
+
+    Deliberately not the daily report -- ranking and formatting are Layer 5.
+    Imported locally so Layer 1 runs do not pay for Layer 2 at all.
+    """
+    from .classify import classify_all, coverage_summary
+
+    items = classify_all(announcements)
+    summary = coverage_summary(items)
+    counts = summary["tier_counts"]
+
+    print()
+    print(
+        f"Classified {summary['total']}: "
+        f"A={counts['A']} B={counts['B']} C={counts['C']} unknown={counts['UNKNOWN']} "
+        f"(value events {summary['value_events']}, suppressed {summary['suppressed_noise']})"
+    )
+    if summary["total"]:
+        print(
+            f"  unknown rate {summary['unknown_rate']:.1%} -- unrecognised filings are flagged for "
+            f"review, not suppressed"
+        )
+    if summary["needs_review"]:
+        print(f"  {summary['needs_review']} flagged for review (low confidence or contested)")
+
+    value_events = [i for i in items if i.classification.is_value_event]
+    if value_events:
+        print("\nValue events:")
+        for item in value_events:
+            ann, cls = item.announcement, item.classification
+            ticker = ann.nse_symbol or ann.bse_scrip_code or ann.company_name[:18]
+            print(f"  [{cls.tier.value}] {ticker:12} {cls.event_type.value:24} {cls.rationale}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="scanner", description="Layer 1: ingest BSE/NSE corporate announcements")
     p.add_argument("--config", default=None, help="path to config.yaml (default: config/config.yaml)")
@@ -45,6 +80,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="restrict to this source (repeatable); default is every source enabled in config",
     )
     p.add_argument("--output-dir", default=None, help="override output directory")
+    p.add_argument(
+        "--classify",
+        action="store_true",
+        help="run the Layer 2 rule-based classifier and print a tier breakdown (diagnostic; "
+        "the ranked report is Layer 5)",
+    )
     p.add_argument("--dry-run", action="store_true", help="fetch and summarise, write nothing")
     p.add_argument("--log-level", default=None, help="DEBUG/INFO/WARNING/ERROR")
     return p
@@ -91,6 +132,9 @@ def main(argv: list[str] | None = None) -> int:
 
     for line in run.summary_lines():
         print(line)
+
+    if args.classify:
+        _print_classification(run.announcements)
 
     if not args.dry_run:
         persist(run, args.output_dir or config.output_dir)
