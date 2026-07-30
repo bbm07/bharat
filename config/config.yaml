@@ -82,6 +82,29 @@ scoring:
 output:
   directory: data/raw
 
+# Layer 6. The event study is what decides whether the Layer 3 scores mean
+# anything; until it runs on real prices, every score is an untested hypothesis.
+backtest:
+  # Long-format daily closes: date,symbol,close. Populate from NSE bhavcopy.
+  # The benchmark series lives in the same file under its own symbol.
+  prices_csv: data/prices.csv
+  benchmark: NIFTY
+
+  # Event window in TRADING days: one session before through five after.
+  window: [-1, 5]
+
+  # Which tiers to evaluate. The brief specifies Tier A events.
+  tiers: [A]
+
+  # false => market-adjusted returns (beta fixed at 1.0), the honest default on a
+  # small sample. true => estimate beta per event from prior sessions, falling
+  # back to 1.0 where there is not enough clean history.
+  estimate_beta: false
+
+  # Permutation count for the significance test. Higher is slower and more
+  # precise; the seed is fixed in code so a reported p-value is reproducible.
+  permutations: 2000
+
 # Layer 4 splits the report into Watchlist and Market-wide using this list.
 #
 # Entries are classified by shape, so you can mix them:

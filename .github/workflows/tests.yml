@@ -248,6 +248,86 @@ jobs:
           print("report OK:", result.feed.counts())
           PY
 
+      # Layer 6 must be honest in both directions: no edge invented from noise,
+      # and real edge detected when it exists. A study that always says "no edge"
+      # would pass a one-sided check while being useless.
+      - name: Verify the event study reports null on noise and detects a planted effect
+        run: |
+          python - <<'PY'
+          import sys
+          from datetime import date, datetime, timedelta
+          sys.path[:0] = ["tests", "."]
+          from scanner.backtest import PriceStore, Series, run_event_study
+          from scanner.backtest.stats import MIN_USEFUL_SAMPLE
+          from scanner.classify import classify_all
+          from scanner.classify.taxonomy import Classification, EventType, Tier
+          from scanner.models import IST, Announcement
+          from scanner.score import FundamentalsStore, score_all
+          from scanner.score.engine import Score, ScoredAnnouncement
+
+          prices = PriceStore.from_csv("tests/fixtures/prices_sample.csv")
+          fundamentals = FundamentalsStore.from_csv("tests/fixtures/fundamentals_sample.csv")
+          assert prices.has_benchmark
+
+          # (a) random-walk prices -> must report no edge
+          sessions = prices.get("RELIANCE").dates
+          symbols = ["RELIANCE", "LT", "SBIN", "TATAMOTORS", "SMALLCAP", "TCS", "HCLTECH", "NTPC"]
+          anns = []
+          for i in range(40):
+              s = symbols[i % len(symbols)]
+              d = sessions[30 + i * 4]
+              anns.append(Announcement(
+                  source="NSE", source_id=f"{s}-{i}", source_reliability=1.0, company_name=s,
+                  nse_symbol=s, subcategory="Award of Order / Receipt of Order",
+                  headline="Received a Letter of Award for an order worth Rs. 4,250 Crore.",
+                  disclosed_at=datetime(d.year, d.month, d.day, 11, 0, tzinfo=IST)))
+          null_result = run_event_study(score_all(classify_all(anns), fundamentals), prices,
+                                        permutations=500)
+          assert null_result.n == 40, null_result.skipped
+          assert not null_result.magnitude_correlation.is_significant, (
+              "the study found significance in random-walk prices")
+          assert "no demonstrated edge" in null_result.verdict()
+
+          # (b) a planted effect -> must be detected
+          days, day = [], date(2026, 1, 1)
+          while len(days) < 200:
+              if day.weekday() < 5:
+                  days.append(day)
+              day += timedelta(days=1)
+          planted = PriceStore([Series("NIFTY", days, [1000.0] * len(days))])
+          events = []
+          for i in range(40):
+              symbol, idx = f"SYM{i:02d}", 40 + i * 3
+              value = 10 + (i % 10) * 10
+              drift = value / 100 * 0.01
+              closes = [100.0]
+              for pos in range(1, len(days)):
+                  closes.append(closes[-1] * (1 + (drift if idx <= pos <= idx + 5 else 0.0)))
+              planted.add(Series(symbol, days, closes))
+              ev = days[idx]
+              events.append(ScoredAnnouncement(
+                  Announcement(source="NSE", source_id=symbol, source_reliability=1.0,
+                               company_name=symbol, nse_symbol=symbol,
+                               subcategory="Award of Order / Receipt of Order", headline="Order win",
+                               disclosed_at=datetime(ev.year, ev.month, ev.day, 11, 0, tzinfo=IST)),
+                  Classification(event_type=EventType.ORDER_WIN, tier=Tier.A, confidence=0.9,
+                                 rationale="planted"),
+                  Score(value=float(value), confidence=0.9, direction=1, rationale="planted")))
+          planted_result = run_event_study(events, planted, permutations=500)
+          assert planted_result.magnitude_correlation.coefficient > 0.8, planted_result.verdict()
+          assert planted_result.magnitude_correlation.is_significant
+
+          # A small sample must never read as evidence.
+          small = run_event_study(score_all(classify_all(anns[:5]), fundamentals), prices,
+                                  permutations=100)
+          assert "nothing can be concluded" in small.verdict()
+          assert str(MIN_USEFUL_SAMPLE) in small.verdict()
+
+          print(f"event study OK: null rho={null_result.magnitude_correlation.coefficient:+.3f} "
+                f"(p={null_result.magnitude_correlation.p_value:.3f}), "
+                f"planted rho={planted_result.magnitude_correlation.coefficient:+.3f}")
+          PY
+
       - name: Validate the notebooks parse and import the shared modules
         run: |
           python - <<'PY'
@@ -258,6 +338,7 @@ jobs:
               "notebooks/02_layer2_classifier.ipynb": "from scanner.classify import",
               "notebooks/03_layer3_scoring.ipynb": "from scanner.score import",
               "notebooks/04_layers45_report.ipynb": "from scanner.pipeline import",
+              "notebooks/05_layer6_eventstudy.ipynb": "from scanner.backtest import",
           }
           found = sorted(str(p) for p in pathlib.Path("notebooks").glob("*.ipynb"))
           assert found == sorted(expected), f"unexpected notebook set: {found}"

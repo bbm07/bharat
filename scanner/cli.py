@@ -32,6 +32,47 @@ def _parse_date(text: str) -> date:
     raise argparse.ArgumentTypeError(f"Unrecognised date {text!r} (use YYYY-MM-DD, 'today' or 'yesterday')")
 
 
+def _print_backtest(announcements: list, config: Config) -> None:
+    """Layer 6 diagnostic: the event study over the ingested range."""
+    from .backtest import PriceStore, run_event_study
+    from .classify import classify_all
+    from .score import score_all
+
+    log = logging.getLogger("scanner.cli")
+    csv_path = config.prices_csv
+    if csv_path is None:
+        log.error("backtest.prices_csv is not configured — the event study cannot run")
+        return
+
+    prices = PriceStore.from_csv(csv_path, benchmark=str(config.backtest.get("benchmark", "NIFTY")))
+    store = load_fundamentals_for_cli(config)
+    scored = score_all(classify_all(announcements), store)
+
+    result = run_event_study(
+        scored,
+        prices,
+        window=config.backtest_window,
+        estimate_beta=bool(config.backtest.get("estimate_beta", False)),
+        tiers=tuple(str(t) for t in (config.backtest.get("tiers") or ["A"])),
+        permutations=int(config.backtest.get("permutations", 2000)),
+    )
+
+    print()
+    print("=" * 78)
+    print(result.verdict())
+    print("=" * 78)
+    if result.skipped:
+        print("\nEvents excluded:")
+        for reason, count in sorted(result.skipped.items()):
+            print(f"  {count:>5}  {reason}")
+
+
+def load_fundamentals_for_cli(config: Config):
+    from .pipeline import load_fundamentals
+
+    return load_fundamentals(config)
+
+
 def _print_scores(announcements: list, config: Config) -> None:
     """Layer 3 diagnostic: the ranked feed with each score's derivation.
 
@@ -153,6 +194,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="run every built layer and write the daily report (markdown + JSON + CSV) "
         "into the output directory. This is the actual deliverable.",
     )
+    p.add_argument(
+        "--backtest",
+        action="store_true",
+        help="run the Layer 6 event study over the ingested range. Needs a price history "
+        "(backtest.prices_csv) and a range long enough to contain events — a single day "
+        "cannot validate anything.",
+    )
     p.add_argument("--dry-run", action="store_true", help="fetch and summarise, write nothing")
     p.add_argument("--log-level", default=None, help="DEBUG/INFO/WARNING/ERROR")
     return p
@@ -204,6 +252,15 @@ def main(argv: list[str] | None = None) -> int:
         _print_classification(run.announcements)
     if args.score:
         _print_scores(run.announcements, config)
+
+    if args.backtest:
+        if from_date == to_date:
+            log.warning(
+                "--backtest over a single day (%s) cannot validate anything; pass a range "
+                "spanning months of events",
+                from_date,
+            )
+        _print_backtest(run.announcements, config)
 
     output_dir = args.output_dir or config.output_dir
 

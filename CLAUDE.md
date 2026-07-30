@@ -20,6 +20,7 @@ python -m scanner.cli --date today                 # live Layer 1 pull
 python -m scanner.cli --date today --classify      # + Layer 2 tier breakdown
 python -m scanner.cli --date today --score         # + Layer 3 ranked feed
 python -m scanner.cli --date today --report        # + Layers 4+5: writes the daily report
+python -m scanner.cli --from A --to B --backtest   # Layer 6 event study (needs prices + range)
 python scripts/replay_fixtures.py --report         # offline demo over recorded payloads
 ```
 
@@ -29,7 +30,8 @@ configured yet.
 
 ## Architecture
 
-Six layers, built one at a time. Layers 1-5 exist today; Layer 6 does not.
+All six layers exist. What does NOT exist: the optional LLM second pass, the optional
+dashboard, RSS/news sources, and PDF text extraction.
 
 ```
 Layer 1  Data ingestion      → scanner/sources/{bse,nse}.py → scanner/ingest.py
@@ -37,7 +39,7 @@ Layer 2  Event classifier    → scanner/classify/ (rules; LLM pass still behind
 Layer 3  Materiality scoring → scanner/score/ (signed [-100,+100]; uncalibrated)
 Layer 4  Watchlist match     → scanner/watchlist.py (multi-key: symbol/ISIN/scrip code)
 Layer 5  Output              → scanner/report/ (markdown + JSON/CSV; no dashboard yet)
-Layer 6  Validation          → NOT BUILT: event-study backtest (CAR over [-1,+5] days)
+Layer 6  Validation          → scanner/backtest/ (event study, CAR over [-1,+5] sessions)
 ```
 
 `scanner/pipeline.py` wires them together — use `run_pipeline()` rather than re-assembling
@@ -87,6 +89,16 @@ Layers 4-5 module map:
 **BSE rows carry a scrip code and no NSE symbol.** Any code that matches announcements to a
 user-supplied list must go through `Watchlist.matches(ann, store)`, which cross-references the
 fundamentals file — a naive `ann.nse_symbol in watchlist` silently drops every BSE filing.
+
+Layer 6 module map:
+
+- `scanner/backtest/prices.py` — `PriceStore` (long-format CSV from bhavcopy),
+  `effective_event_day()` (post-15:30 filings roll to the next session).
+- `scanner/backtest/stats.py` — Spearman/Pearson and a permutation test; no scipy.
+- `scanner/backtest/eventstudy.py` — `compute_car()`, `run_event_study()`, `EventStudyResult`.
+
+Windows are in **trading days**, computed by position in the price series. An incomplete
+window is dropped, never truncated — a 3-day CAR is not comparable to a 7-day one.
 
 ## Conventions that must hold
 
@@ -151,7 +163,16 @@ Layer 6 exists to check whether `|score|` ordering actually correlates with real
 abnormal returns. Hold the model to the same bar as any trading signal and report a weak
 edge as weak.
 
-Until Layer 6 runs, **every score is an untested hypothesis**. Do not add language anywhere —
-report footer, README, docstrings, commit messages — implying the scoring is validated,
-predictive or calibrated. The report footer and `manifest.scores_calibrated: false` say so
-explicitly; keep it that way.
+Layer 6 exists but **has only ever run against synthetic random-walk prices**, where it
+correctly reports no relationship. Until it runs on real bhavcopy history, every score is an
+untested hypothesis. Do not add language anywhere — report footer, README, docstrings, commit
+messages — implying the scoring is validated, predictive or calibrated. The report footer and
+`manifest.scores_calibrated: false` say so explicitly; keep it that way.
+
+When changing Layer 6, keep the **two-sided** test: the study must report no edge on random
+prices *and* detect a planted effect. A backtest that always says "no edge" passes a one-sided
+check while being useless. Both directions are asserted in `tests/test_backtest.py` and CI.
+
+Every known bias in the study (no sector benchmark, no confounding-event control, clustered
+returns, survivorship) favours finding edge that is not there. Keep that list current in the
+README rather than quietly dropping items from it.

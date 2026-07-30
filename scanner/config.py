@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "config.yaml"
 
-_KNOWN_KEYS = {"sources", "ingestion", "output", "watchlist", "logging", "scoring"}
+_KNOWN_KEYS = {"sources", "ingestion", "output", "watchlist", "logging", "scoring", "backtest"}
 
 
 @dataclass(slots=True)
@@ -41,6 +41,7 @@ class Config:
     ingestion: dict[str, Any] = field(default_factory=dict)
     output: dict[str, Any] = field(default_factory=dict)
     scoring: dict[str, Any] = field(default_factory=dict)
+    backtest: dict[str, Any] = field(default_factory=dict)
     watchlist: list[str] = field(default_factory=list)
     logging_level: str = "INFO"
     extra: dict[str, Any] = field(default_factory=dict)
@@ -64,6 +65,17 @@ class Config:
         """Path to the Screener export, if one is configured."""
         raw = self.scoring.get("fundamentals_csv")
         return Path(raw) if raw else None
+
+    @property
+    def prices_csv(self) -> Path | None:
+        """Path to the daily price history for Layer 6, if configured."""
+        raw = self.backtest.get("prices_csv")
+        return Path(raw) if raw else None
+
+    @property
+    def backtest_window(self) -> tuple[int, int]:
+        window = self.backtest.get("window") or [-1, 5]
+        return int(window[0]), int(window[1])
 
     @property
     def watchlist_symbols(self) -> set[str]:
@@ -101,6 +113,7 @@ class Config:
             ingestion=dict(data.get("ingestion") or {}),
             output=dict(data.get("output") or {}),
             scoring=dict(data.get("scoring") or {}),
+            backtest=dict(data.get("backtest") or {}),
             watchlist=list(data.get("watchlist") or []),
             logging_level=str((data.get("logging") or {}).get("level", "INFO")).upper(),
             extra={k: v for k, v in data.items() if k not in _KNOWN_KEYS},

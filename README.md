@@ -12,7 +12,7 @@ that plausibly move the stock — while suppressing procedural/compliance noise.
 | 3 | Materiality scoring vs fundamentals | **built** (uncalibrated — see Layer 6) |
 | 4 | Watchlist match + ranking | **built** |
 | 5 | Markdown / JSON / CSV feed | **built** (dashboard not built) |
-| 6 | Event-study backtest (CAR validation) | not started |
+| 6 | Event-study backtest (CAR validation) | **built** (needs real prices) |
 
 `stock-analyzer.html` is a pre-existing standalone browser tool, unrelated to this pipeline.
 
@@ -55,9 +55,14 @@ python scripts/replay_fixtures.py --fail-nse --report      # shows graceful degr
 Exit code is **0** for a complete run and **1** for an incomplete one, so a scheduled
 job surfaces a gap instead of recording an empty day.
 
+```bash
+# Layer 6: does the score predict anything? Needs a price history and a long range.
+python -m scanner.cli --from 2026-01-01 --to 2026-06-30 --backtest
+```
+
 Notebooks (`01_layer1_ingestion`, `02_layer2_classifier`, `03_layer3_scoring`,
-`04_layers45_report` in `notebooks/`) are exploration only. They import the same modules as the
-CLI; nothing is reimplemented there.
+`04_layers45_report`, `05_layer6_eventstudy` in `notebooks/`) are exploration only. They import
+the same modules as the CLI; nothing is reimplemented there.
 
 ## Layer 1 — the normalised schema
 
@@ -350,7 +355,7 @@ a warning rather than reverting the whole section.
 python -m pytest tests -q
 ```
 
-321 tests, fully offline — the adapters are driven by recorded exchange payloads in
+363 tests, fully offline — the adapters are driven by recorded exchange payloads in
 `tests/fixtures/`, so the suite never touches the network. Coverage is weighted toward the
 failure modes: proxy denials, HTML error pages served with HTTP 200, expired NSE cookies,
 mid-pagination timeouts, renamed fields, and the holiday-vs-outage distinction.
@@ -375,16 +380,74 @@ asserts it lands in Tier C from both exchanges, driven from the raw payloads
   often lack `tzdata`.
 - `.py` is authoritative; `.ipynb` is for exploration and imports the same modules.
 
-## Next: Layer 6 — the one that matters
+## Layer 6 — the event study
 
-The event study. For historically flagged Tier A events, compute cumulative abnormal return
-over [-1, +5] trading days against a benchmark or sector index, then rank-correlate `|score|`
-against realised CAR.
+`run_event_study(scored, prices)` (`scanner/backtest/`). For Tier A events, compute cumulative
+abnormal return over a [-1, +5] **trading-day** window and rank-correlate the score against the
+realised move.
 
-Until that runs, **every score this pipeline emits is an untested hypothesis**. Layers 2–5 are
-a well-tested filter and a plausible ordering; whether the ordering predicts anything is
-unknown. Layer 6 needs NSE bhavcopy price data, which is a source this pipeline does not yet
-have.
+```
+AR_t = r_stock,t − beta · r_benchmark,t       (beta = 1 unless estimated)
+CAR  = Σ AR_t over the window
+```
 
-Also outstanding: the optional LLM second-pass classifier behind a config flag, and the RSS /
-news source from the brief's data-source list.
+### Built to make a weak result visible, not quotable
+
+- **Permutation test, not a t-approximation.** The p-value is the fraction of random
+  re-pairings at least as extreme as the observed correlation — no distributional assumption,
+  and the seed is fixed so a reported p-value is reproducible. No scipy dependency.
+- **`n` is reported everywhere.** Below 30 paired observations the verdict says
+  *"nothing can be concluded… this run validates the plumbing, not the model."*
+- **Excluded events are counted with reasons** (`no_price_series`, `window_incomplete`,
+  `no_prediction`, …). A study that silently drops two thirds of its sample is not a study.
+- **An incomplete window is dropped, not truncated** — a 3-day CAR is not comparable to a
+  7-day one.
+- **Post-close filings roll to the next session.** A disclosure at 18:22 IST cannot have moved
+  that day's close. Getting this wrong measures the announcement-day return *before* the news
+  was public, which is an efficient way to manufacture a fake edge.
+- **Market-adjusted (beta = 1) by default.** On a small sample an estimated beta adds noise;
+  `estimate_beta: true` is available and the model used is recorded on the result.
+
+The suite verifies the study in **both** directions: it reports no edge on random-walk prices,
+*and* detects a planted effect (rho > 0.8) when one is really there. A backtest that always
+says "no edge" would pass a one-sided check while being useless.
+
+### Price input
+
+Long-format CSV at `backtest.prices_csv` (default `data/prices.csv`): `date,symbol,close`, with
+the benchmark under its own symbol (`NIFTY`). Populate from NSE bhavcopy. A missing file logs a
+warning and the study reports that it could not run — no traceback, no fabricated result.
+
+### Known biases — all pointing the same way
+
+No sector benchmark (a sector-wide move reads as company-specific abnormal return); no
+confounding-event control (two filings in one week share an overlapping CAR and are counted
+twice); survivorship and thin-trading effects unhandled; permutation p-values assume
+exchangeability, but event-window returns cluster in time; only one window, no robustness check
+across [-1,+1] / [0,+10].
+
+Every one of these biases favours **finding edge that is not there**. A null result from this
+layer is therefore more trustworthy than a positive one.
+
+## Current status of the model itself
+
+The pipeline is built and tested. **The scoring is still an untested hypothesis** — the event
+study has only ever run against synthetic random-walk prices, where it correctly reports no
+relationship. Nobody has yet run it on real bhavcopy data over real history, which is the only
+thing that would justify acting on a score.
+
+To get an actual answer: build `data/prices.csv` from bhavcopy, ingest and score several months
+of announcements, then run `--backtest`. Expect to need a few hundred events. And if you tune
+the Layer 3 weights until the correlation looks good, the correlation stops meaning anything —
+split the history and report out of sample.
+
+## Not built
+
+- The optional **LLM second-pass classifier** behind a config flag (`scanner/classify/` is
+  rules-only). Its job would be the `needs_review` population, and the brief requires prompting
+  it to down-classify internal reorganisations of wholly-owned entities.
+- The optional **dashboard** (score distribution, top movers). The JSON/CSV feed is its input.
+- **RSS / news sources** from the brief's source list, and Screener fetching (fundamentals are
+  read from a CSV export you provide).
+- **PDF text extraction.** Where a filing's substance is in the attachment, Layer 2 sees only
+  the headline and Layer 3 finds no numbers. `attachment_url` is captured for it.
