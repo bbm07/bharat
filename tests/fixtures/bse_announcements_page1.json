@@ -1,0 +1,85 @@
+{
+  "Table": [
+    {
+      "NEWSID": "8f2b1c44-1a55-4d0e-9c31-77aa10ce4001",
+      "SCRIP_CD": 500325,
+      "SLONGNAME": "Reliance Industries Ltd",
+      "NEWSSUB": "Award of Order / Receipt of Order",
+      "HEADLINE": "Reliance Industries Ltd has informed the Exchange regarding receipt of a Letter of Award from Indian Oil Corporation Ltd for supply of petrochemical feedstock aggregating to Rs. 4,250 Crore, to be executed over 24 months.",
+      "MORE": "The order value represents approximately 0.5% of consolidated turnover for FY26.",
+      "CATEGORYNAME": "Company Update",
+      "SUBCATNAME": "Award of Order / Receipt of Order",
+      "DT_TM": "2026-07-29T15:42:11.000",
+      "NEWS_DT": "2026-07-29T00:00:00",
+      "News_submission_dt": "2026-07-29T15:40:02.000",
+      "DissemDT": "2026-07-29T15:42:11.000",
+      "ATTACHMENTNAME": "8f2b1c44_1a55_4d0e.pdf",
+      "Fld_Attachsize": 284511,
+      "CRITICALNEWS": 0,
+      "ANNOUNCEMENT_TYPE": "C",
+      "PDFFLAG": 1,
+      "NSURL": "",
+      "TotalPageCnt": 2
+    },
+    {
+      "NEWSID": "3c77de91-2b40-41aa-8f19-55bc22de4002",
+      "SCRIP_CD": 532555,
+      "SLONGNAME": "NTPC Ltd",
+      "NEWSSUB": "Scheme of Arrangement",
+      "HEADLINE": "NTPC Ltd has informed the Exchange that the Board has granted in-principle approval for the merger of its two wholly-owned step-down subsidiaries in the United States, namely NTPC USA Holdings Inc. and NTPC Power America Inc., into NTPC International Ltd, the Company's material wholly-owned subsidiary. There is no change in the shareholding pattern of the Company and no impact on consolidated financials.",
+      "MORE": "The proposed merger is an internal reorganisation undertaken for administrative and cost efficiency. The entities being merged are wholly-owned and remain within the consolidation boundary.",
+      "CATEGORYNAME": "Corp. Action",
+      "SUBCATNAME": "Scheme of Arrangement",
+      "DT_TM": "2026-07-29T17:05:33.000",
+      "NEWS_DT": "2026-07-29T00:00:00",
+      "DissemDT": "2026-07-29T17:05:33.000",
+      "ATTACHMENTNAME": "3c77de91_2b40_41aa.pdf",
+      "Fld_Attachsize": 156320,
+      "CRITICALNEWS": 0,
+      "ANNOUNCEMENT_TYPE": "C",
+      "PDFFLAG": 1,
+      "TotalPageCnt": 2
+    },
+    {
+      "NEWSID": "aa019f37-9c12-4bb8-a7d5-11ef33aa4003",
+      "SCRIP_CD": 500510,
+      "SLONGNAME": "Larsen & Toubro Ltd",
+      "NEWSSUB": "Board Meeting Intimation",
+      "HEADLINE": "Larsen & Toubro Ltd has informed the Exchange that a meeting of the Board of Directors will be held on 05 August 2026 to consider and approve the unaudited financial results for the quarter ended 30 June 2026.",
+      "MORE": "",
+      "CATEGORYNAME": "Board Meeting",
+      "SUBCATNAME": "Board Meeting Intimation",
+      "DT_TM": "29 Jul 2026 11:18:44",
+      "NEWS_DT": "2026-07-29T00:00:00",
+      "ATTACHMENTNAME": "aa019f37_9c12_4bb8.pdf",
+      "Fld_Attachsize": 48210,
+      "CRITICALNEWS": 0,
+      "ANNOUNCEMENT_TYPE": "C",
+      "PDFFLAG": 1,
+      "TotalPageCnt": 2
+    },
+    {
+      "NEWSID": "b41cc820-7d33-4e77-bd90-99aa44bb4004",
+      "SCRIP_CD": 532540,
+      "SLONGNAME": "Tata Consultancy Services Ltd",
+      "NEWSSUB": "Trading Window",
+      "HEADLINE": "Intimation regarding closure of trading window for dealing in the securities of the Company from 01 July 2026 till 48 hours after declaration of financial results.",
+      "MORE": "",
+      "CATEGORYNAME": "Company Update",
+      "SUBCATNAME": "Trading Window-XBRL",
+      "DT_TM": "2026-07-29T09:05:00.000",
+      "NEWS_DT": "2026-07-29T00:00:00",
+      "ATTACHMENTNAME": "",
+      "Fld_Attachsize": 0,
+      "CRITICALNEWS": 0,
+      "ANNOUNCEMENT_TYPE": "C",
+      "PDFFLAG": 0,
+      "TotalPageCnt": 2
+    }
+  ],
+  "Table1": [
+    {
+      "ROWCNT": 6
+    }
+  ]
+}

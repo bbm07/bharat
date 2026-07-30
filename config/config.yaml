@@ -1,0 +1,41 @@
+# Indian Equity Value-Event Scanner -- configuration
+#
+# Code reads this file; nothing tunable is hard-coded. Only the Layer 1 keys
+# below are consumed today -- keys for later layers can be added here and will
+# round-trip untouched (Config.extra) until those layers are built.
+
+logging:
+  level: INFO
+
+sources:
+  bse:
+    enabled: true
+    timeout_seconds: 30
+    max_retries: 3
+    # BSE paginates; each page is ~50 rows. A busy day is 1500+ market-wide
+    # announcements, so leave headroom -- the adapter stops early on its own.
+    max_pages: 60
+    page_size_hint: 50
+    scrip_code: ""        # "" = whole market; set a code to scan one company
+
+  nse:
+    enabled: true
+    timeout_seconds: 30
+    max_retries: 3
+    # NSE rejects or truncates long ranges; requests are chunked to this size.
+    max_range_days: 30
+    index: equities
+
+ingestion:
+  # Reserved for Layer 1 extensions (PDF text extraction, RSS feeds).
+  fetch_attachment_text: false
+
+output:
+  directory: data/raw
+
+# Layer 4 filters against this list. NSE trading symbols, uppercase.
+# Empty means market-wide only (no watchlist section in the report).
+watchlist: []
+  # - RELIANCE
+  # - LT
+  # - BHEL

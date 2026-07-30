@@ -1,0 +1,106 @@
+"""Run the real Layer 1 pipeline over recorded exchange payloads.
+
+Why this exists: the live pull needs reachable exchange hosts. This script
+drives the *same* adapters, orchestrator and persistence code from the recorded
+payloads in ``tests/fixtures/``, so the schema and the end-to-end flow can be
+inspected anywhere -- CI, a locked-down network, or a machine that has never
+had a successful BSE call.
+
+It is a demo/inspection tool, not a data source. For real data:
+
+    python -m scanner.cli --date today
+
+Usage:
+    python scripts/replay_fixtures.py [--output-dir DIR] [--fail-nse]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+from conftest import FakeResponse, FakeSession, load_fixture  # noqa: E402
+from scanner.config import Config  # noqa: E402
+from scanner.ingest import persist, run_ingestion, to_dataframe  # noqa: E402
+from scanner.sources.bse import BSEAnnouncementSource  # noqa: E402
+from scanner.sources.nse import NSEAnnouncementSource  # noqa: E402
+
+DAY = date(2026, 7, 29)
+
+
+def bse_source() -> BSEAnnouncementSource:
+    pages = [load_fixture("bse_announcements_page1.json"), load_fixture("bse_announcements_page2.json")]
+
+    def handler(url: str, params: dict[str, Any] | None) -> FakeResponse:
+        page = int((params or {}).get("pageno", 1))
+        if page <= len(pages):
+            return FakeResponse(pages[page - 1])
+        return FakeResponse({"Table": [], "Table1": [{"ROWCNT": 6}]})
+
+    return BSEAnnouncementSource(session=FakeSession(handler), page_size_hint=4)
+
+
+def nse_source(fail: bool = False) -> NSEAnnouncementSource:
+    rows = load_fixture("nse_announcements.json")
+
+    def handler(url: str, params: dict[str, Any] | None) -> FakeResponse:
+        if "api/" not in url:
+            return FakeResponse(None, status_code=200, text="<html>bootstrap</html>")
+        if fail:
+            return FakeResponse(None, status_code=503, text="Service Unavailable")
+        return FakeResponse(rows)
+
+    return NSEAnnouncementSource(session=FakeSession(handler))
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Replay recorded exchange payloads through Layer 1")
+    p.add_argument("--output-dir", default=None, help="write a snapshot here (default: don't write)")
+    p.add_argument("--fail-nse", action="store_true", help="simulate NSE being down, to show degradation")
+    p.add_argument("--log-level", default="WARNING")
+    args = p.parse_args(argv)
+
+    logging.basicConfig(level=args.log_level, format="%(levelname)-7s %(name)s: %(message)s")
+
+    run = run_ingestion(Config(), DAY, DAY, sources=[bse_source(), nse_source(fail=args.fail_nse)])
+
+    print("=" * 100)
+    for line in run.summary_lines():
+        print(line)
+    print("=" * 100)
+
+    df = to_dataframe(run.announcements)
+    with __import__("pandas").option_context("display.width", 200, "display.max_colwidth", 46):
+        print("\nFlat view (subset of columns):\n")
+        print(
+            df[["disclosed_at", "source", "nse_symbol", "bse_scrip_code", "subcategory", "headline"]].to_string(
+                index=False
+            )
+        )
+
+    print("\nOne full record as normalised JSON:\n")
+    sample = next((a for a in run.announcements if a.source == "BSE" and a.subcategory == "Scheme of Arrangement"), None)
+    if sample is not None:
+        print(json.dumps(sample.to_dict(), indent=2, ensure_ascii=False, default=str))
+
+    print("\nRun manifest:\n")
+    print(json.dumps(run.manifest(), indent=2))
+
+    if args.output_dir:
+        print()
+        persist(run, args.output_dir)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,45 @@
+{
+  "Table": [
+    {
+      "NEWSID": "d90ff112-4a67-4c19-9e02-88cd55ee4005",
+      "SCRIP_CD": 500112,
+      "SLONGNAME": "State Bank of India",
+      "NEWSSUB": "Credit Rating",
+      "HEADLINE": "State Bank of India has informed the Exchange that CRISIL Ratings has upgraded its long-term rating on the Bank's Tier-II bonds from CRISIL AA+/Stable to CRISIL AAA/Stable.",
+      "MORE": "The upgrade reflects sustained improvement in asset quality and capitalisation.",
+      "CATEGORYNAME": "Company Update",
+      "SUBCATNAME": "Credit Rating",
+      "DT_TM": "2026-07-29T18:22:07.000",
+      "NEWS_DT": "2026-07-29T00:00:00",
+      "ATTACHMENTNAME": "d90ff112_4a67_4c19.pdf",
+      "Fld_Attachsize": 92140,
+      "CRITICALNEWS": 1,
+      "ANNOUNCEMENT_TYPE": "C",
+      "PDFFLAG": 1,
+      "TotalPageCnt": 2
+    },
+    {
+      "NEWSID": "ef220a55-6b81-4d22-91cc-22ab66ff4006",
+      "SCRIP_CD": 532281,
+      "SLONGNAME": "HCL Technologies Ltd",
+      "NEWSSUB": "Newspaper Publication",
+      "HEADLINE": "Copy of the newspaper advertisement published in Business Standard and Jansatta regarding the notice of the 33rd Annual General Meeting.",
+      "MORE": "",
+      "CATEGORYNAME": "Company Update",
+      "SUBCATNAME": "Newspaper Publication",
+      "DT_TM": "2026-07-29T10:44:19.000",
+      "NEWS_DT": "2026-07-29T00:00:00",
+      "ATTACHMENTNAME": "ef220a55_6b81_4d22.pdf",
+      "Fld_Attachsize": 611234,
+      "CRITICALNEWS": 0,
+      "ANNOUNCEMENT_TYPE": "C",
+      "PDFFLAG": 1,
+      "TotalPageCnt": 2
+    }
+  ],
+  "Table1": [
+    {
+      "ROWCNT": 6
+    }
+  ]
+}
