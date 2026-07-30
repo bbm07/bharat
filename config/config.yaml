@@ -82,9 +82,20 @@ scoring:
 output:
   directory: data/raw
 
-# Layer 4 filters against this list. NSE trading symbols, uppercase.
+# Layer 4 splits the report into Watchlist and Market-wide using this list.
+#
+# Entries are classified by shape, so you can mix them:
+#   RELIANCE       -> NSE trading symbol
+#   INE002A01018   -> ISIN
+#   500325         -> BSE scrip code
+#
+# BSE announcements carry a scrip code and NO symbol, so a symbol-only watchlist
+# would miss them. Matching cross-references the fundamentals file to resolve all
+# three identifiers onto one company -- keep that file populated for the
+# companies you follow, or watchlist them by scrip code as well.
+#
 # Empty means market-wide only (no watchlist section in the report).
 watchlist: []
   # - RELIANCE
   # - LT
-  # - BHEL
+  # - 500325

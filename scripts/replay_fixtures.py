@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from conftest import FakeResponse, FakeSession, load_fixture  # noqa: E402
 from scanner.config import Config  # noqa: E402
 from scanner.ingest import persist, run_ingestion, to_dataframe  # noqa: E402
+from scanner.score import FundamentalsStore  # noqa: E402
 from scanner.sources.bse import BSEAnnouncementSource  # noqa: E402
 from scanner.sources.nse import NSEAnnouncementSource  # noqa: E402
 
@@ -72,6 +73,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--fail-nse", action="store_true", help="simulate NSE being down, to show degradation")
     p.add_argument("--classify", action="store_true", help="also run the Layer 2 classifier over the result")
     p.add_argument("--score", action="store_true", help="also run Layer 3 scoring (implies --classify)")
+    p.add_argument(
+        "--report",
+        action="store_true",
+        help="render the full daily report (Layers 4+5) to stdout; use --output-dir to also write files",
+    )
+    p.add_argument(
+        "--watchlist",
+        default="RELIANCE,LT",
+        help="comma-separated watchlist for the demo report (default: RELIANCE,LT)",
+    )
     p.add_argument(
         "--no-fundamentals",
         action="store_true",
@@ -131,9 +142,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    {item.classification.rationale}")
 
     if args.score:
-        # Config is imported at module scope; a local import here would shadow it
-        # for the whole function and break the ingestion call above.
-        from scanner.score import FundamentalsStore, ScoringWeights, rank, score_all, score_summary
+        # Config and FundamentalsStore are imported at module scope; a local
+        # import of either here would shadow it for the whole function and break
+        # the uses above and below.
+        from scanner.score import ScoringWeights, rank, score_all, score_summary
 
         config = Config.load()
         weights = ScoringWeights.from_config(config.scoring)
@@ -170,6 +182,26 @@ def main(argv: list[str] | None = None) -> int:
             ticker = item.announcement.nse_symbol or item.announcement.bse_scrip_code
             print(f"  {ticker} ({item.score.value:+.1f}):")
             print(f"    {item.score.rationale}")
+
+    if args.report:
+        from scanner.pipeline import run_pipeline, write_report
+
+        config = Config.load()
+        config.watchlist = [s.strip() for s in args.watchlist.split(",") if s.strip()]
+        store = (
+            None
+            if args.no_fundamentals
+            else FundamentalsStore.from_csv(ROOT / "tests" / "fixtures" / "fundamentals_sample.csv")
+        )
+        result = run_pipeline(config, DAY, DAY, store=store, run=run)
+
+        print("\n" + "=" * 100)
+        print("Layers 4+5 — the daily report\n")
+        print(result.markdown)
+
+        if args.output_dir:
+            for kind, path in write_report(result, args.output_dir).items():
+                print(f"  {kind:9} {path}")
 
     print("\nRun manifest:\n")
     print(json.dumps(run.manifest(), indent=2))

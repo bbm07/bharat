@@ -147,6 +147,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="run Layers 2+3 and print the ranked feed with each score's derivation "
         "(diagnostic; the daily report is Layer 5). Implies --classify's work.",
     )
+    p.add_argument(
+        "--report",
+        action="store_true",
+        help="run every built layer and write the daily report (markdown + JSON + CSV) "
+        "into the output directory. This is the actual deliverable.",
+    )
     p.add_argument("--dry-run", action="store_true", help="fetch and summarise, write nothing")
     p.add_argument("--log-level", default=None, help="DEBUG/INFO/WARNING/ERROR")
     return p
@@ -199,8 +205,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.score:
         _print_scores(run.announcements, config)
 
+    output_dir = args.output_dir or config.output_dir
+
+    if args.report:
+        from .pipeline import load_fundamentals, run_pipeline, write_report
+
+        result = run_pipeline(
+            config, from_date, to_date, store=load_fundamentals(config), run=run
+        )
+        counts = result.feed.counts()
+        print(
+            f"\nReport: {result.feed.total_ranked} ranked value events "
+            f"({counts['watchlist']} watchlist, {counts['market_wide']} market-wide), "
+            f"{counts['suppressed']} suppressed"
+        )
+        if not result.complete:
+            print("  the report is tagged INCOMPLETE — coverage is not a full picture of the day")
+        if args.dry_run:
+            print("(--dry-run: report not written)")
+        else:
+            for kind, path in write_report(result, output_dir).items():
+                print(f"  {kind:9} {path}")
+
     if not args.dry_run:
-        persist(run, args.output_dir or config.output_dir)
+        persist(run, output_dir)
     else:
         print("(--dry-run: nothing written)")
 

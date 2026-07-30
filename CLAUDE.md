@@ -19,7 +19,8 @@ python -m pytest tests -q               # full suite, offline, ~0.5s
 python -m scanner.cli --date today                 # live Layer 1 pull
 python -m scanner.cli --date today --classify      # + Layer 2 tier breakdown
 python -m scanner.cli --date today --score         # + Layer 3 ranked feed
-python scripts/replay_fixtures.py --score          # offline demo over recorded payloads
+python -m scanner.cli --date today --report        # + Layers 4+5: writes the daily report
+python scripts/replay_fixtures.py --report         # offline demo over recorded payloads
 ```
 
 CI is `.github/workflows/tests.yml` (Linux + Windows, Python 3.11/3.13, plus a cp1252
@@ -28,16 +29,19 @@ configured yet.
 
 ## Architecture
 
-Six layers, built one at a time. Layers 1-3 exist today.
+Six layers, built one at a time. Layers 1-5 exist today; Layer 6 does not.
 
 ```
 Layer 1  Data ingestion      → scanner/sources/{bse,nse}.py → scanner/ingest.py
 Layer 2  Event classifier    → scanner/classify/ (rules; LLM pass still behind a config flag)
 Layer 3  Materiality scoring → scanner/score/ (signed [-100,+100]; uncalibrated)
-Layer 4  Watchlist match     → filter + rank
-Layer 5  Output              → markdown + JSON/CSV feed, optional dashboard
-Layer 6  Validation          → event-study backtest (CAR over [-1,+5] days)
+Layer 4  Watchlist match     → scanner/watchlist.py (multi-key: symbol/ISIN/scrip code)
+Layer 5  Output              → scanner/report/ (markdown + JSON/CSV; no dashboard yet)
+Layer 6  Validation          → NOT BUILT: event-study backtest (CAR over [-1,+5] days)
 ```
+
+`scanner/pipeline.py` wires them together — use `run_pipeline()` rather than re-assembling
+the layers in new callers.
 
 Keep **classification** (is this a real event?) separate from **scoring** (how big, which
 direction?). Do not collapse them into one heuristic.
@@ -72,6 +76,17 @@ Layer 3 module map:
 - `scanner/score/weights.py` — base weights, magnitude curves, surprise cues.
 - `scanner/score/direction.py` — the +1/-1/0 call.
 - `scanner/score/engine.py` — the formula, `Score`, `rank()`, `score_summary()`.
+
+Layers 4-5 module map:
+
+- `scanner/watchlist.py` — `Watchlist` (entries classified by shape) and `split_feed()`.
+- `scanner/report/markdown.py` — the daily report; coverage warning goes first.
+- `scanner/report/feed.py` — JSON/CSV feed and the run manifest.
+- `scanner/pipeline.py` — `run_pipeline()` / `write_report()`.
+
+**BSE rows carry a scrip code and no NSE symbol.** Any code that matches announcements to a
+user-supplied list must go through `Watchlist.matches(ann, store)`, which cross-references the
+fundamentals file — a naive `ann.nse_symbol in watchlist` silently drops every BSE filing.
 
 ## Conventions that must hold
 
@@ -135,3 +150,8 @@ it: a missed acquisition costs far more than one extra row to review. Guarded in
 Layer 6 exists to check whether `|score|` ordering actually correlates with realised
 abnormal returns. Hold the model to the same bar as any trading signal and report a weak
 edge as weak.
+
+Until Layer 6 runs, **every score is an untested hypothesis**. Do not add language anywhere —
+report footer, README, docstrings, commit messages — implying the scoring is validated,
+predictive or calibrated. The report footer and `manifest.scores_calibrated: false` say so
+explicitly; keep it that way.

@@ -193,6 +193,61 @@ jobs:
                 f"small={small.value:+.1f} unsized={unsized.value:+.1f}")
           PY
 
+      # Layers 4+5: the deliverable. Guards the watchlist cross-reference (BSE
+      # rows have no NSE symbol) and that an incomplete run cannot masquerade as
+      # a full report on disk.
+      - name: Verify the report splits, matches BSE rows, and flags partial coverage
+        run: |
+          python - <<'PY'
+          import json, pathlib, sys, tempfile
+          sys.path[:0] = ["scripts", "tests", "."]
+          from replay_fixtures import bse_source, nse_source, DAY
+          from scanner.config import Config
+          from scanner.ingest import run_ingestion
+          from scanner.pipeline import run_pipeline, write_report
+          from scanner.score import FundamentalsStore
+
+          config = Config.load()
+          config.watchlist = ["RELIANCE"]
+          store = FundamentalsStore.from_csv("tests/fixtures/fundamentals_sample.csv")
+
+          run = run_ingestion(config, DAY, DAY, sources=[bse_source(), nse_source()])
+          result = run_pipeline(config, DAY, DAY, store=store, run=run)
+          assert result.complete
+          assert result.feed.total_ranked == 5, result.feed.counts()
+
+          # A symbol watchlist must catch the BSE copy, which carries only a scrip code.
+          sources = {i.announcement.source for i in result.feed.watchlist}
+          assert sources == {"BSE", "NSE"}, f"BSE row dropped from the watchlist: {sources}"
+
+          # The calibration case must not appear anywhere in the report.
+          ranked = result.feed.watchlist + result.feed.market_wide
+          assert all(not i.classification.is_wholly_owned_internal_reorg for i in ranked)
+          assert "internal_reorg_wos" not in result.markdown
+          # And the report must never claim calibration it does not have.
+          assert "uncalibrated" in result.markdown
+          assert result.manifest["scores_calibrated"] is False
+
+          with tempfile.TemporaryDirectory() as tmp:
+              paths = write_report(result, tmp)
+              assert paths["markdown"].name == "report_20260729.md"
+              payload = json.loads(paths["json"].read_text(encoding="utf-8"))
+              assert payload["manifest"]["coverage_complete"] is True
+
+          # A failed source: warning first, INCOMPLETE in the filename.
+          broken_run = run_ingestion(config, DAY, DAY, sources=[bse_source(), nse_source(fail=True)])
+          broken = run_pipeline(config, DAY, DAY, store=store, run=broken_run)
+          assert broken.complete is False
+          assert "INCOMPLETE COVERAGE" in broken.markdown
+          assert broken.markdown.index("INCOMPLETE COVERAGE") < broken.markdown.index("## Watchlist")
+          with tempfile.TemporaryDirectory() as tmp:
+              paths = write_report(broken, tmp)
+              assert "INCOMPLETE" in paths["markdown"].name, paths["markdown"].name
+              assert json.loads(paths["json"].read_text(encoding="utf-8"))["manifest"]["coverage_complete"] is False
+
+          print("report OK:", result.feed.counts())
+          PY
+
       - name: Validate the notebooks parse and import the shared modules
         run: |
           python - <<'PY'
@@ -202,6 +257,7 @@ jobs:
               "notebooks/01_layer1_ingestion.ipynb": "from scanner.ingest import",
               "notebooks/02_layer2_classifier.ipynb": "from scanner.classify import",
               "notebooks/03_layer3_scoring.ipynb": "from scanner.score import",
+              "notebooks/04_layers45_report.ipynb": "from scanner.pipeline import",
           }
           found = sorted(str(p) for p in pathlib.Path("notebooks").glob("*.ipynb"))
           assert found == sorted(expected), f"unexpected notebook set: {found}"

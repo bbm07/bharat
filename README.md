@@ -10,8 +10,8 @@ that plausibly move the stock — while suppressing procedural/compliance noise.
 | 1 | Data ingestion (BSE + NSE announcements) | **built** |
 | 2 | Event classifier (`event_type` + tier) | **built** (rules; LLM pass pending) |
 | 3 | Materiality scoring vs fundamentals | **built** (uncalibrated — see Layer 6) |
-| 4 | Watchlist match + ranking | not started |
-| 5 | Markdown / JSON / CSV feed + dashboard | not started |
+| 4 | Watchlist match + ranking | **built** |
+| 5 | Markdown / JSON / CSV feed | **built** (dashboard not built) |
 | 6 | Event-study backtest (CAR validation) | not started |
 
 `stock-analyzer.html` is a pre-existing standalone browser tool, unrelated to this pipeline.
@@ -37,6 +37,9 @@ python -m scanner.cli --date today --classify
 # ingest + classify + score (Layer 3 ranked feed)
 python -m scanner.cli --date today --score
 
+# the actual deliverable: writes report_<date>.md + feed_<date>.{json,csv}
+python -m scanner.cli --date today --report
+
 # a range, one source, no files written
 python -m scanner.cli --from 2026-07-01 --to 2026-07-29 --source bse --dry-run
 
@@ -44,15 +47,17 @@ python -m scanner.cli --from 2026-07-01 --to 2026-07-29 --source bse --dry-run
 python scripts/replay_fixtures.py
 python scripts/replay_fixtures.py --classify              # + Layer 2 verdicts
 python scripts/replay_fixtures.py --score                 # + Layer 3 ranked feed
+python scripts/replay_fixtures.py --report                # + Layers 4+5 daily report
 python scripts/replay_fixtures.py --score --no-fundamentals   # shows the unsized path
-python scripts/replay_fixtures.py --fail-nse              # shows graceful degradation
+python scripts/replay_fixtures.py --fail-nse --report      # shows graceful degradation
 ```
 
 Exit code is **0** for a complete run and **1** for an incomplete one, so a scheduled
 job surfaces a gap instead of recording an empty day.
 
-Notebooks (`01_layer1_ingestion`, `02_layer2_classifier`, `03_layer3_scoring` in `notebooks/`)
-are exploration only. They import the same modules as the CLI; nothing is reimplemented there.
+Notebooks (`01_layer1_ingestion`, `02_layer2_classifier`, `03_layer3_scoring`,
+`04_layers45_report` in `notebooks/`) are exploration only. They import the same modules as the
+CLI; nothing is reimplemented there.
 
 ## Layer 1 — the normalised schema
 
@@ -279,6 +284,57 @@ study. Specific known weaknesses:
 - **Fundamentals go stale.** A CSV export carries no as-of date, and a six-month-old market
   cap silently misprices every ratio computed against it.
 
+## Layers 4 & 5 — watchlist matching and the report
+
+`run_pipeline(config, from_date, to_date)` (`scanner/pipeline.py`) wires every built layer
+together, so the CLI, the notebooks and the replay script all take one path.
+
+### The watchlist trap
+
+**BSE announcements carry a scrip code and no NSE symbol.** A watchlist of symbols matched
+naively against `nse_symbol` silently drops every BSE filing — and BSE is the source with the
+richer category codes, so those are the rows most worth keeping.
+
+Matching therefore works on three keys and cross-references the fundamentals file, which
+already maps symbol ↔ ISIN ↔ scrip code onto one company. A watchlist entry of `RELIANCE`
+matches a BSE row identified only as scrip `500325`. Config entries are classified by shape,
+so you can mix `RELIANCE`, `INE002A01018` and `500325` freely.
+
+Entries the fundamentals file has never heard of are reported (`unresolved_watchlist`), because
+a typo'd or delisted ticker otherwise just looks like a quiet day.
+
+Ranking is by `|score|`, so direction does not affect position — a −70 outranks a +40. The feed
+is a triage queue ordered by how much a filing might move the stock, not by whether it is good
+news. Tier C and unjudged rows never enter either section; they are counted in `suppressed` so
+the report can state what it dropped.
+
+### The report
+
+`report_<date>.md`, `feed_<date>.json`, `feed_<date>.csv` in the output directory.
+
+Three rules the markdown follows:
+
+1. **Coverage before content.** If a source failed, the `⚠ INCOMPLETE COVERAGE` warning is the
+   first thing in the file, the filename gains `_INCOMPLETE`, and `manifest.coverage_complete`
+   is `false`. A short feed on a broken day must never read like a quiet market. A genuinely
+   quiet day says so explicitly instead.
+2. **Never a bare number.** Every row carries its one-line reason, and unsized rows are marked
+   `_(unsized)_` so a score is not mistaken for a measurement it is not.
+3. **Say what was dropped.** The suppressed count, unknown rate and unsized rate are part of
+   the report, not hidden diagnostics.
+
+Row format follows the brief: ticker · event_type · tier · signed score · direction · rationale
+· source link. The headline is deliberately **not** in the markdown table — it lives in the
+JSON and CSV, so a consumer that needs the original wording has it without the table becoming
+unreadable.
+
+The footer states that scores are uncalibrated, and `manifest.scores_calibrated` is `false` —
+in the data, not only the prose.
+
+### Not built
+
+The optional dashboard. The JSON/CSV feed is the input for one.
+
 ## Config
 
 All tunables live in `config/config.yaml` — source toggles, timeouts, pagination limits,
@@ -294,7 +350,7 @@ a warning rather than reverting the whole section.
 python -m pytest tests -q
 ```
 
-265 tests, fully offline — the adapters are driven by recorded exchange payloads in
+321 tests, fully offline — the adapters are driven by recorded exchange payloads in
 `tests/fixtures/`, so the suite never touches the network. Coverage is weighted toward the
 failure modes: proxy denials, HTML error pages served with HTTP 200, expired NSE cookies,
 mid-pagination timeouts, renamed fields, and the holiday-vs-outage distinction.
@@ -319,11 +375,16 @@ asserts it lands in Tier C from both exchanges, driven from the raw payloads
   often lack `tzdata`.
 - `.py` is authoritative; `.ipynb` is for exploration and imports the same modules.
 
-## Next: Layer 4
+## Next: Layer 6 — the one that matters
 
-Watchlist matching and ranking: split the ranked feed into *Watchlist* and *Market-wide*
-sections using `config.watchlist_symbols`. Note that BSE-only rows carry a scrip code and no
-NSE symbol, so matching needs the same multi-key lookup the fundamentals store uses.
+The event study. For historically flagged Tier A events, compute cumulative abnormal return
+over [-1, +5] trading days against a benchmark or sector index, then rank-correlate `|score|`
+against realised CAR.
 
-Then Layer 5 (markdown + JSON/CSV output) and Layer 6, which is the one that tells us whether
-any of the Layer 3 scoring has real edge.
+Until that runs, **every score this pipeline emits is an untested hypothesis**. Layers 2–5 are
+a well-tested filter and a plausible ordering; whether the ordering predicts anything is
+unknown. Layer 6 needs NSE bhavcopy price data, which is a source this pipeline does not yet
+have.
+
+Also outstanding: the optional LLM second-pass classifier behind a config flag, and the RSS /
+news source from the brief's data-source list.

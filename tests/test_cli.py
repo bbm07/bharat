@@ -157,6 +157,47 @@ def test_score_is_off_by_default(monkeypatch, capsys):
     assert "Scored" not in capsys.readouterr().out
 
 
+def test_report_flag_writes_all_three_files(monkeypatch, tmp_path, capsys):
+    order = ann(sid="ord", headline="Received an order worth Rs. 4,250 Crore.")
+    order.subcategory = "Award of Order / Receipt of Order"
+    order.nse_symbol = "RELIANCE"
+    monkeypatch.setattr("scanner.cli.build_sources", lambda cfg: [StubSource("BSE", [order])])
+
+    assert main(["--date", "2026-07-29", "--report", "--output-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "ranked value events" in out
+    assert list(tmp_path.glob("report_20260729.md"))
+    assert list(tmp_path.glob("feed_20260729.json"))
+    assert list(tmp_path.glob("feed_20260729.csv"))
+
+
+def test_report_flag_respects_dry_run(monkeypatch, tmp_path, capsys):
+    order = ann(sid="ord", headline="Received an order worth Rs. 4,250 Crore.")
+    order.subcategory = "Award of Order / Receipt of Order"
+    monkeypatch.setattr("scanner.cli.build_sources", lambda cfg: [StubSource("BSE", [order])])
+
+    main(["--date", "2026-07-29", "--report", "--dry-run", "--output-dir", str(tmp_path)])
+    assert "report not written" in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_report_flag_tags_an_incomplete_run(monkeypatch, tmp_path, capsys):
+    """A partial report must be distinguishable on disk and in the output."""
+    monkeypatch.setattr(
+        "scanner.cli.build_sources",
+        lambda cfg: [StubSource("BSE", status=SourceStatus.FAILED, error="HTTP 503")],
+    )
+    assert main(["--date", "2026-07-29", "--report", "--output-dir", str(tmp_path)]) == 1
+    assert "tagged INCOMPLETE" in capsys.readouterr().out
+    assert list(tmp_path.glob("report_20260729_INCOMPLETE.md"))
+
+
+def test_report_is_off_by_default(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr("scanner.cli.build_sources", lambda cfg: [StubSource("BSE", [ann()])])
+    main(["--date", "2026-07-29", "--output-dir", str(tmp_path)])
+    assert not list(tmp_path.glob("report_*.md"))
+
+
 def test_parser_rejects_unknown_source():
     with pytest.raises(SystemExit):
         build_parser().parse_args(["--source", "mcx"])
